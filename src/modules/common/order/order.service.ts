@@ -29,8 +29,11 @@ import {
   Between,
   EntityManager,
   FindOptionsWhere,
+  LessThanOrEqual,
   MoreThan,
+  MoreThanOrEqual,
   QueryRunner,
+  Repository,
 } from 'typeorm';
 import {
   CollectPaymentDto,
@@ -54,19 +57,38 @@ export class OrderService {
   ) {
     const productRepo = await this.tenantDbService.getRepository(ProductEntity);
 
+    // Values may come from the DB (pg returns decimals as strings), so coerce
+    // everything before doing arithmetic or comparisons.
+    total_sale = Number(total_sale);
+    payment = Number(payment ?? 0);
+    products = products.map((p) => ({
+      ...p,
+      qty: Number(p.qty),
+      price: Number(p.price),
+      total: Number(p.total),
+    }));
+
+    // Stock is checked against the total quantity per product, since a paid
+    // and a free line may share a product.
+    const qtyByProduct = new Map<number, number>();
+    for (const p of products) {
+      qtyByProduct.set(
+        p.product_id,
+        (qtyByProduct.get(p.product_id) ?? 0) + p.qty,
+      );
+    }
+    for (const [productId, qty] of qtyByProduct) {
+      const product = await productRepo.findOne({ where: { id: productId } });
+      if (!product) throw new NotFoundException('Product not found');
+      if (Number(product.current_stock) < qty) {
+        throw new BadRequestException('Product has insufficient stock');
+      }
+    }
+
     // validate products and calculate total
     const productSet = new Set();
     let calculatedTotal = 0;
     for (const p of products) {
-      // Validate products stock;
-      const product = await productRepo.findOne({
-        where: { id: p.product_id },
-      });
-      if (!product) throw new NotFoundException('Product not found');
-      if (product.current_stock < p.qty) {
-        throw new BadRequestException('Product has insufficient stock');
-      }
-
       calculatedTotal += p.total;
       // If price is 0, it must be marked as free
       if (p.price === 0 && !p.is_free) {
@@ -100,7 +122,7 @@ export class OrderService {
     }
 
     // Validate payment does not exceed total_sale
-    if ((payment || 0) > total_sale) {
+    if (payment > total_sale) {
       throw new BadRequestException('Payment cannot exceed total sale amount');
     }
   }
@@ -253,61 +275,87 @@ export class OrderService {
 
   async updateOrder(orderId: number, payload: UpdateOrderDto) {
     const orderRepo = await this.tenantDbService.getRepository(OrderEntity);
-    const order = await orderRepo.findOne({
+    const existing = await orderRepo.findOne({
       where: { id: orderId },
       relations: { products: true },
     });
-    if (!order) throw new NotFoundException('Order not found');
+    if (!existing) throw new NotFoundException('Order not found');
 
-    if (order.status === OrderStatus.DELIVERED) {
+    if (existing.status === OrderStatus.DELIVERED) {
       throw new BadRequestException('Cannot edit a delivered order');
     }
 
-    const total_sale = payload.total_sale ?? order.total_sale;
-    const payment = payload.payment ?? order.payment;
+    // Fallbacks come from the DB as decimal strings: coerce to numbers.
+    const total_sale = Number(payload.total_sale ?? existing.total_sale);
+    const payment = Number(payload.payment ?? existing.payment);
     const products =
       payload.products ??
-      order.products.map((p) => ({
+      existing.products.map((p) => ({
         product_id: p.product_id,
-        qty: p.qty,
-        price: p.price,
-        total: p.total,
+        qty: Number(p.qty),
+        price: Number(p.price),
+        total: Number(p.total),
         is_free: p.is_free,
       }));
-    const due = total_sale - payment;
 
     await this.orderValidation(products, total_sale, payment);
 
-    order.total_sale = total_sale;
-    order.payment = payment;
-    order.due = due;
-
-    // Replace products if provided
-    if (payload.products) {
-      const opRepo =
-        await this.tenantDbService.getRepository(OrderProductEntity);
-      await opRepo.delete({ order: { id: orderId } });
-
-      const newProducts = payload.products.map((p) => {
-        const op = new OrderProductEntity();
-        op.product_id = p.product_id;
-        op.qty = p.qty;
-        op.price = p.price;
-        op.total = p.total;
-        op.order = order;
-        op.is_free = p.is_free;
-        return op;
-      });
-      await opRepo.save(newProducts);
-
-      if (newProducts.some((p) => p.is_free)) {
-        order.status = OrderStatus.PENDING;
-      } else {
-        order.status = OrderStatus.UNDELIVERED;
+    const qr = await this.tenantDbService.createQueryRunner();
+    await qr.connect();
+    await qr.startTransaction();
+    let order: OrderEntity;
+    try {
+      const txOrderRepo = qr.manager.getRepository(OrderEntity);
+      // Re-read under lock so an edit can't race a delivery.
+      await this.lockOrder(txOrderRepo, orderId);
+      const current = await txOrderRepo.findOne({ where: { id: orderId } });
+      if (!current) throw new NotFoundException('Order not found');
+      if (current.status === OrderStatus.DELIVERED) {
+        throw new BadRequestException('Cannot edit a delivered order');
       }
-    }
 
-    await orderRepo.save(order);
+      const update: Partial<OrderEntity> = {
+        total_sale,
+        payment,
+        due: total_sale - payment,
+      };
+
+      // Replace products if provided. The order is updated with update()
+      // rather than save() so the cascade on order.products can't re-insert
+      // the rows that were just deleted.
+      if (payload.products) {
+        const opRepo = qr.manager.getRepository(OrderProductEntity);
+        await opRepo.delete({ order: { id: orderId } });
+
+        const newProducts = payload.products.map((p) => {
+          const op = new OrderProductEntity();
+          op.product_id = p.product_id;
+          op.qty = p.qty;
+          op.price = p.price;
+          op.total = p.total;
+          op.order = { id: orderId } as OrderEntity;
+          op.is_free = p.is_free;
+          return op;
+        });
+        await opRepo.save(newProducts);
+
+        update.status = newProducts.some((p) => p.is_free)
+          ? OrderStatus.PENDING
+          : OrderStatus.UNDELIVERED;
+      }
+
+      await txOrderRepo.update({ id: orderId }, update);
+      order = (await txOrderRepo.findOne({
+        where: { id: orderId },
+        relations: { products: true },
+      }))!;
+      await qr.commitTransaction();
+    } catch (err) {
+      await qr.rollbackTransaction();
+      throw err;
+    } finally {
+      await qr.release();
+    }
 
     return {
       success: true,
@@ -331,6 +379,10 @@ export class OrderService {
       const totalReceived = cashReceived + discount;
 
       const orderRepo = qr.manager.getRepository(OrderEntity);
+      // Lock the order row first (FOR UPDATE can't be applied to the outer
+      // joins below). A concurrent delivery of the same order waits here and
+      // then sees status = DELIVERED, so stock/balances are applied once.
+      await this.lockOrder(orderRepo, orderId);
       const order = await orderRepo.findOne({
         where: { id: orderId },
         relations: {
@@ -400,53 +452,67 @@ export class OrderService {
         { last_order: new Date() },
       );
 
-      // Update product stock (batch via query builder)
+      // Update product stock. Quantities are summed per product (a paid and a
+      // free line can share one), and the decrement only succeeds while enough
+      // stock remains, so stock can't go negative under concurrent deliveries.
       const productRepo = qr.manager.getRepository(ProductEntity);
+      const qtyByProduct = new Map<number, number>();
       for (const item of order.products) {
-        await productRepo.decrement(
-          { id: item.product_id },
-          'current_stock',
-          item.qty,
+        qtyByProduct.set(
+          item.product_id,
+          (qtyByProduct.get(item.product_id) ?? 0) + Number(item.qty),
         );
-        await productRepo.increment({ id: item.product_id }, 'sold', item.qty);
+      }
+      for (const [productId, qty] of qtyByProduct) {
+        const result = await productRepo
+          .createQueryBuilder()
+          .update(ProductEntity)
+          .set({
+            current_stock: () => 'current_stock - :qty',
+            sold: () => 'sold + :qty',
+          })
+          .where('id = :productId AND current_stock >= :qty', {
+            productId,
+            qty,
+          })
+          .execute();
+        if (!result.affected) {
+          throw new BadRequestException(
+            `Product #${productId} has insufficient stock`,
+          );
+        }
       }
 
       // Update user stats
       const userRepo = qr.manager.getRepository(UserEntity);
-      if (order.delivered_by) {
+      await userRepo.increment({ id: currentUserId }, 'delivered_order', 1);
+      if (cashReceived > 0) {
         await userRepo.increment(
-          { id: order.delivered_by.id },
-          'delivered_order',
-          1,
+          { id: currentUserId },
+          'have_money',
+          cashReceived,
         );
+      }
+      // The creator row can be gone (relation is ON DELETE SET NULL).
+      const creatorId = order.created_by?.id;
+      if (creatorId) {
         await userRepo.increment(
-          { id: order.created_by.id },
+          { id: creatorId },
           'total_sale',
           order.total_sale,
         );
-        await userRepo.increment(
-          { id: order.created_by.id },
-          'due_sale',
-          order.due,
-        );
+        await userRepo.increment({ id: creatorId }, 'due_sale', order.due);
         if (advancePayment > 0) {
           await userRepo.increment(
-            { id: order.created_by.id },
+            { id: creatorId },
             'have_money',
             advancePayment,
-          );
-        }
-        if (cashReceived > 0) {
-          await userRepo.increment(
-            { id: order.delivered_by.id },
-            'have_money',
-            cashReceived,
           );
         }
       }
 
       // Update sales targets
-      await this.updateSalesTargets(order, discount, qr.manager);
+      await this.updateSalesTargets(order, discount, currentUserId, qr.manager);
 
       // Update cash reports
       await this.reportService.updateCashReport(
@@ -473,16 +539,16 @@ export class OrderService {
       }
 
       // Update stock reports per product
-      for (const item of order.products) {
+      for (const [productId, qty] of qtyByProduct) {
         const product = await productRepo.findOne({
-          where: { id: item.product_id },
+          where: { id: productId },
         });
         if (product) {
           await this.reportService.updateStockReport(
-            item.product_id,
-            item.qty,
+            productId,
+            qty,
             0,
-            product.current_stock,
+            Number(product.current_stock),
             qr.manager,
           );
         }
@@ -513,6 +579,9 @@ export class OrderService {
 
     try {
       const orderRepo = qr.manager.getRepository(OrderEntity);
+      // Lock so two concurrent collections can't both pass the due check
+      // against the same stale value.
+      await this.lockOrder(orderRepo, orderId);
       const order = await orderRepo.findOne({
         where: { id: orderId },
         relations: { shop: true, delivered_by: true },
@@ -553,7 +622,7 @@ export class OrderService {
             'Discount can only be applied to the amount being collected in this transaction',
           );
         }
-        const maxDiscount = order.total_sale * 0.01;
+        const maxDiscount = Number(order.total_sale) * 0.01;
         if (discountAmount > maxDiscount) {
           throw new BadRequestException(
             `Discount (${discountAmount}) exceeds maximum 1% of total sale (${maxDiscount.toFixed(2)})`,
@@ -609,10 +678,12 @@ export class OrderService {
         );
       }
 
-      // Update cash reports
+      // Update cash reports. The discount settles part of the due just like
+      // cash does (it is booked as an expense below), so it counts toward
+      // collection - otherwise closing cash would drop by the discount.
       await this.reportService.updateCashReport(
         'collection',
-        collectionAmount,
+        collectionAmount + discountAmount,
         qr.manager,
       );
 
@@ -721,12 +792,28 @@ export class OrderService {
 
   // --- Private helpers ---
 
+  /** SELECT ... FOR UPDATE on the order row, inside the caller's transaction. */
+  private async lockOrder(orderRepo: Repository<OrderEntity>, orderId: number) {
+    const locked = await orderRepo.findOne({
+      where: { id: orderId },
+      select: { id: true },
+      lock: { mode: 'pessimistic_write' },
+    });
+    if (!locked) throw new NotFoundException('Order not found');
+  }
+
+  /**
+   * Credits the delivered sale to sales targets. Per the PRD the credit is
+   * split 50/50 between the order creator and the delivery user (all of it
+   * when they are the same person). Only RUNNING targets whose date range
+   * covers today are credited, and the increment is atomic.
+   */
   private async updateSalesTargets(
     order: OrderEntity,
     discount: number,
+    deliveryUserId: number,
     manager: EntityManager,
   ) {
-    const targetRepo = manager.getRepository(Target);
     const totalSale = Number(order.total_sale) - discount;
 
     // Apply customer commission percentage to determine achievable amount
@@ -736,15 +823,32 @@ export class OrderService {
 
     if (achievableAmount <= 0) return;
 
-    const target = await targetRepo.findOne({
-      where: {
-        user: { id: order.created_by.id },
-        status: CommissionStatus.RUNNING,
-      },
-    });
-    if (target) {
-      target.achived_amnt = Number(target.achived_amnt) + achievableAmount;
-      await targetRepo.save(target);
+    const creatorId = order.created_by?.id;
+    const credits = new Map<number, number>();
+    if (!creatorId || creatorId === deliveryUserId) {
+      credits.set(deliveryUserId, achievableAmount);
+    } else {
+      const deliveryShare = Math.floor(achievableAmount / 2);
+      credits.set(deliveryUserId, deliveryShare);
+      credits.set(creatorId, achievableAmount - deliveryShare);
+    }
+
+    const targetRepo = manager.getRepository(Target);
+    const now = new Date();
+    for (const [userId, amount] of credits) {
+      if (amount <= 0) continue;
+      const target = await targetRepo.findOne({
+        where: {
+          user: { id: userId },
+          status: CommissionStatus.RUNNING,
+          start_date: LessThanOrEqual(now),
+          end_date: MoreThanOrEqual(now),
+        },
+        select: { id: true },
+      });
+      if (target) {
+        await targetRepo.increment({ id: target.id }, 'achived_amnt', amount);
+      }
     }
   }
 

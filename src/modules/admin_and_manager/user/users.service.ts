@@ -1,9 +1,11 @@
 import { TenantDatabaseService } from '@/database/tenant-datasource.manager';
-import { UserEntity } from '@/entites/user.entity';
+import { Designation, UserEntity } from '@/entites/user.entity';
 import { API_Meta } from '@/types/common';
 import { clampLimit, deleteFile } from '@/utils/file.util';
 import {
+  BadRequestException,
   ConflictException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
   NotImplementedException,
@@ -11,6 +13,14 @@ import {
 import bcrypt from 'bcryptjs';
 import { FindOptionsWhere, ILike } from 'typeorm';
 import { CreateUserDto, getAllUserDto, UpdateUserDto } from './user.dto';
+
+/** Higher number = more privileged. Users may only manage users ranked below them. */
+const RANK: Record<Designation, number> = {
+  [Designation.SALES_MAN]: 0,
+  [Designation.STORE_MANAGER]: 1,
+  [Designation.ADMIN]: 2,
+  [Designation.SUPER_ADMIN]: 3,
+};
 
 @Injectable()
 export class UsersService {
@@ -23,14 +33,45 @@ export class UsersService {
     return user;
   }
 
+  /** The acting user, read from the DB so a stale token can't carry an old role. */
+  private async getActor(actorId: number) {
+    const actor = await this.getUser({ id: actorId });
+    if (!actor) throw new ForbiddenException('Not allowed');
+    return actor;
+  }
+
+  private assertCanAssign(actor: UserEntity, designation: Designation) {
+    if (RANK[designation] >= RANK[actor.designation]) {
+      throw new ForbiddenException(
+        'You cannot assign a role equal to or above your own',
+      );
+    }
+  }
+
+  private assertCanManage(actor: UserEntity, target: UserEntity) {
+    if (RANK[target.designation] >= RANK[actor.designation]) {
+      throw new ForbiddenException(
+        'You cannot manage a user with a role equal to or above your own',
+      );
+    }
+  }
+
   private hashPass(password: string): string {
     return bcrypt.hashSync(password, 10);
   }
 
   async createUser(payload: CreateUserDto, currentUserId: number) {
+    const actor = await this.getActor(currentUserId);
+    this.assertCanAssign(actor, payload.designation);
+
     const user = await this.getUser({ phone: payload.phone });
     if (user) {
       throw new ConflictException('User already exists');
+    }
+
+    const dbInfo = await this.tenantDatabaseService.getDataDatabase();
+    if (dbInfo.current_user >= dbInfo.max_user) {
+      throw new ConflictException('Maximum user limit reached');
     }
 
     const hashPassword = this.hashPass(payload.password);
@@ -147,11 +188,21 @@ export class UsersService {
     };
   }
 
-  async updateUser(userId: number, payload: UpdateUserDto) {
+  async updateUser(userId: number, payload: UpdateUserDto, actorId: number) {
     const userRepo = await this.tenantDatabaseService.getRepository(UserEntity);
     const user = await userRepo.findOne({ where: { id: userId } });
     if (!user) {
       throw new NotFoundException('User not found');
+    }
+
+    const actor = await this.getActor(actorId);
+    const isSelf = user.id === actor.id;
+    if (!isSelf) this.assertCanManage(actor, user);
+    if (payload.designation && payload.designation !== user.designation) {
+      if (isSelf) {
+        throw new ForbiddenException('You cannot change your own role');
+      }
+      this.assertCanAssign(actor, payload.designation);
     }
 
     if (payload.phone) {
@@ -178,12 +229,17 @@ export class UsersService {
     };
   }
 
-  async softDeleteUser(userId: number) {
+  async softDeleteUser(userId: number, actorId: number) {
     const userRepo = await this.tenantDatabaseService.getRepository(UserEntity);
     const user = await userRepo.findOne({ where: { id: userId } });
     if (!user) {
       throw new NotFoundException('User not found');
     }
+
+    if (user.id === actorId) {
+      throw new BadRequestException('You cannot delete your own account');
+    }
+    this.assertCanManage(await this.getActor(actorId), user);
 
     const deletedUserResult = await userRepo.softDelete({ id: userId });
 

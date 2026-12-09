@@ -3,20 +3,26 @@ import { ReportUpdateService } from '@/services/report-update.service';
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { OrderService } from './order.service';
 
+const qb = {
+  update: jest.fn().mockReturnThis(),
+  set: jest.fn().mockReturnThis(),
+  where: jest.fn().mockReturnThis(),
+  execute: jest.fn(),
+};
+
 const mockRepo = {
   find: jest.fn(),
   findOne: jest.fn(),
   findAndCount: jest.fn(),
-  create: jest
-    .fn()
-    .mockImplementation((d: Record<string, unknown>) => ({ id: 1, ...d })),
-  save: jest.fn().mockImplementation((d: Record<string, unknown>) => d),
+  create: jest.fn(),
+  save: jest.fn(),
   update: jest.fn(),
-  softDelete: jest.fn().mockResolvedValue({ affected: 1 }),
+  softDelete: jest.fn(),
   delete: jest.fn(),
   count: jest.fn(),
   increment: jest.fn(),
   decrement: jest.fn(),
+  createQueryBuilder: jest.fn(() => qb),
 };
 
 const mockQr = {
@@ -25,12 +31,12 @@ const mockQr = {
   commitTransaction: jest.fn(),
   rollbackTransaction: jest.fn(),
   release: jest.fn(),
-  manager: { getRepository: jest.fn().mockReturnValue(mockRepo) },
+  manager: { getRepository: jest.fn(() => mockRepo) },
 };
 
 const mockTenantDb = {
-  getRepository: jest.fn().mockResolvedValue(mockRepo),
-  createQueryRunner: jest.fn().mockResolvedValue(mockQr),
+  getRepository: jest.fn(() => Promise.resolve(mockRepo)),
+  createQueryRunner: jest.fn(() => Promise.resolve(mockQr)),
 };
 
 const mockReportService = {
@@ -38,386 +44,441 @@ const mockReportService = {
   updateStockReport: jest.fn(),
 };
 
+const line = (
+  product_id: number,
+  qty: number,
+  price: number,
+  is_free = false,
+) => ({
+  product_id,
+  qty,
+  price,
+  total: qty * price,
+  is_free,
+});
+
 describe('OrderService', () => {
   let service: OrderService;
 
   beforeEach(() => {
-    service = new OrderService(
-      mockTenantDb as unknown as TenantDatabaseService,
-      mockReportService as unknown as ReportUpdateService,
-    );
     jest.clearAllMocks();
+    mockRepo.findOne.mockReset();
     mockRepo.create.mockImplementation((d: Record<string, unknown>) => ({
       id: 1,
       ...d,
     }));
-    mockRepo.save.mockImplementation((d: Record<string, unknown>) => d);
+    mockRepo.save.mockImplementation((d: unknown) => d);
+    mockRepo.update.mockResolvedValue({ affected: 1 });
+    mockRepo.softDelete.mockResolvedValue({ affected: 1 });
+    qb.execute.mockResolvedValue({ affected: 1 });
+    service = new OrderService(
+      mockTenantDb as unknown as TenantDatabaseService,
+      mockReportService as unknown as ReportUpdateService,
+    );
   });
 
   describe('createOrder', () => {
-    const validPayload = {
+    const payload = {
       shop_id: 1,
-      delivered_by: 2,
-      products: [
-        {
-          product_id: 1,
-          product_name: 'Coffee',
-          qty: 5,
-          price: 100,
-          total: 500,
-          is_free: false,
-        },
-      ],
+      products: [line(1, 5, 100)],
       total_sale: 500,
       payment: 200,
     };
 
-    it('should create order successfully', async () => {
+    it('creates an order', async () => {
       mockRepo.findOne
-        .mockResolvedValueOnce({ id: 1, shop_name: 'Shop' }) // customer
-        .mockResolvedValueOnce({ id: 2, name: 'Delivery Guy' }) // delivery user
-        .mockResolvedValueOnce({ id: 1, name: 'Coffee', stock: 100 }); // product validation
+        .mockResolvedValueOnce({ id: 1 }) // customer
+        .mockResolvedValueOnce({ id: 1, current_stock: '100.00' }); // product
 
-      const result = await service.createOrder(validPayload, 1);
+      const result = await service.createOrder(payload, 1);
       expect(result.success).toBe(true);
-      expect(result.message).toBe('Order created successfully');
+      expect(mockRepo.save).toHaveBeenCalled();
     });
 
-    it('should throw if customer not found', async () => {
+    it('throws if the customer does not exist', async () => {
       mockRepo.findOne.mockResolvedValueOnce(null);
-
-      await expect(service.createOrder(validPayload, 1)).rejects.toThrow(
+      await expect(service.createOrder(payload, 1)).rejects.toThrow(
         NotFoundException,
       );
     });
 
-    it('should throw if product does not exist', async () => {
-      mockRepo.findOne
-        .mockResolvedValueOnce({ id: 1 }) // customer
-        .mockResolvedValueOnce({ id: 2 }) // delivery user
-        .mockResolvedValueOnce(null); // product not found
-
-      await expect(service.createOrder(validPayload, 1)).rejects.toThrow(
-        BadRequestException,
-      );
-    });
-
-    it('should throw if product has insufficient stock', async () => {
-      mockRepo.findOne
-        .mockResolvedValueOnce({ id: 1 }) // customer
-        .mockResolvedValueOnce({ id: 2 }) // delivery user
-        .mockResolvedValueOnce({ id: 1, name: 'Coffee', stock: 2 }); // only 2 in stock, need 5
-
-      await expect(service.createOrder(validPayload, 1)).rejects.toThrow(
-        BadRequestException,
-      );
-    });
-
-    it('should throw if products total does not match total_sale', async () => {
-      mockRepo.findOne
-        .mockResolvedValueOnce({ id: 1 }) // customer
-        .mockResolvedValueOnce({ id: 2 }) // delivery user
-        .mockResolvedValueOnce({ id: 1, name: 'Coffee', stock: 100 }); // product valid
-
-      const badPayload = { ...validPayload, total_sale: 999 };
-      await expect(service.createOrder(badPayload, 1)).rejects.toThrow(
-        BadRequestException,
-      );
-    });
-
-    it('should throw if payment exceeds total_sale', async () => {
+    it('throws if a product does not exist', async () => {
       mockRepo.findOne
         .mockResolvedValueOnce({ id: 1 })
-        .mockResolvedValueOnce({ id: 2 })
-        .mockResolvedValueOnce({ id: 1, name: 'Coffee', stock: 100 });
+        .mockResolvedValueOnce(null);
+      await expect(service.createOrder(payload, 1)).rejects.toThrow(
+        NotFoundException,
+      );
+    });
 
-      const badPayload = { ...validPayload, payment: 9999 };
-      await expect(service.createOrder(badPayload, 1)).rejects.toThrow(
+    it('compares stock numerically, not as decimal strings', async () => {
+      // "100.00" < "20.00" is true as strings; 100 < 20 is false.
+      mockRepo.findOne
+        .mockResolvedValueOnce({ id: 1 })
+        .mockResolvedValueOnce({ id: 1, current_stock: '100.00' });
+      const result = await service.createOrder(
+        { ...payload, products: [line(1, 20, 25)] },
+        1,
+      );
+      expect(result.success).toBe(true);
+    });
+
+    it('throws on insufficient stock', async () => {
+      mockRepo.findOne
+        .mockResolvedValueOnce({ id: 1 })
+        .mockResolvedValueOnce({ id: 1, current_stock: '2.00' });
+      await expect(service.createOrder(payload, 1)).rejects.toThrow(
         BadRequestException,
       );
     });
 
-    it('should throw if product qty*price does not match total', async () => {
+    it('sums a paid and a free line of the same product against stock', async () => {
       mockRepo.findOne
         .mockResolvedValueOnce({ id: 1 })
-        .mockResolvedValueOnce({ id: 2 })
-        .mockResolvedValueOnce({ id: 1, name: 'X', stock: 100 });
-
-      const badPayload = {
-        ...validPayload,
-        products: [
+        .mockResolvedValueOnce({ id: 1, current_stock: '8.00' });
+      await expect(
+        service.createOrder(
           {
-            product_id: 1,
-            product_name: 'X',
-            qty: 5,
-            price: 100,
-            total: 999,
-            is_free: false,
+            ...payload,
+            products: [line(1, 5, 100), line(1, 5, 0, true)],
+            payment: 0,
           },
-        ],
-        total_sale: 999,
-      };
-      await expect(service.createOrder(badPayload, 1)).rejects.toThrow(
+          1,
+        ),
+      ).rejects.toThrow('insufficient stock');
+    });
+
+    it('throws if products total does not match total_sale', async () => {
+      mockRepo.findOne
+        .mockResolvedValueOnce({ id: 1 })
+        .mockResolvedValueOnce({ id: 1, current_stock: 100 });
+      await expect(
+        service.createOrder({ ...payload, total_sale: 999 }, 1),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('throws if payment exceeds total_sale', async () => {
+      mockRepo.findOne
+        .mockResolvedValueOnce({ id: 1 })
+        .mockResolvedValueOnce({ id: 1, current_stock: 100 });
+      await expect(
+        service.createOrder({ ...payload, payment: 9999 }, 1),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('throws if a line total is not qty * price', async () => {
+      mockRepo.findOne
+        .mockResolvedValueOnce({ id: 1 })
+        .mockResolvedValueOnce({ id: 1, current_stock: 100 });
+      await expect(
+        service.createOrder(
+          {
+            ...payload,
+            products: [{ ...line(1, 5, 100), total: 999 }],
+            total_sale: 999,
+          },
+          1,
+        ),
+      ).rejects.toThrow(BadRequestException);
+    });
+  });
+
+  describe('updateOrder', () => {
+    // pg returns decimal columns as strings
+    const stored = {
+      id: 7,
+      status: 'undelivered',
+      total_sale: '1000.00',
+      payment: '0.00',
+      due: '1000.00',
+      products: [
+        {
+          product_id: 1,
+          qty: '5.00',
+          price: '100.00',
+          total: '500.00',
+          is_free: false,
+        },
+        {
+          product_id: 2,
+          qty: '5.00',
+          price: '100.00',
+          total: '500.00',
+          is_free: false,
+        },
+      ],
+    };
+
+    it('validates DB fallbacks as numbers and updates in a transaction', async () => {
+      mockRepo.findOne
+        .mockResolvedValueOnce(stored) // initial read
+        .mockResolvedValueOnce({ id: 1, current_stock: '50.00' }) // product 1
+        .mockResolvedValueOnce({ id: 2, current_stock: '50.00' }) // product 2
+        .mockResolvedValueOnce({ id: 7 }) // lock
+        .mockResolvedValueOnce({ ...stored }) // re-read under lock
+        .mockResolvedValueOnce({ ...stored }); // reload after update
+
+      const result = await service.updateOrder(7, { payment: 100 });
+
+      expect(result.success).toBe(true);
+      expect(mockRepo.update).toHaveBeenCalledWith(
+        { id: 7 },
+        { total_sale: 1000, payment: 100, due: 900 },
+      );
+      expect(mockQr.commitTransaction).toHaveBeenCalled();
+    });
+
+    it('rejects a wrong total even when products come from the DB', async () => {
+      // Before the fix, "0" + "500.00" + "500.00" concatenated to NaN and the
+      // total check silently passed for any total_sale.
+      mockRepo.findOne
+        .mockResolvedValueOnce(stored)
+        .mockResolvedValueOnce({ id: 1, current_stock: 50 })
+        .mockResolvedValueOnce({ id: 2, current_stock: 50 });
+
+      await expect(service.updateOrder(7, { total_sale: 1 })).rejects.toThrow(
+        'does not match total_sale',
+      );
+    });
+
+    it('refuses to edit a delivered order', async () => {
+      mockRepo.findOne.mockResolvedValueOnce({
+        ...stored,
+        status: 'delivered',
+      });
+      await expect(service.updateOrder(7, {})).rejects.toThrow(
         BadRequestException,
       );
     });
   });
 
   describe('deliverOrder', () => {
-    const mockOrder = {
+    const order = () => ({
       id: 1,
       status: 'undelivered',
-      total_sale: 500,
-      payment: 200,
-      due: 300,
-      shop: { id: 1 },
-      delivered_by: { id: 2 },
+      total_sale: '500.00',
+      payment: '200.00',
+      due: '300.00',
+      shop: { id: 1, commission: 100 },
       created_by: { id: 3 },
-      products: [{ product_id: 1, qty: 5 }],
-    };
-
-    it('should deliver order and trigger side effects', async () => {
-      mockRepo.findOne.mockResolvedValue({ ...mockOrder });
-
-      const result = await service.deliverOrder(1);
-      expect(result.success).toBe(true);
-      expect(mockQr.commitTransaction).toHaveBeenCalled();
-      expect(mockReportService.updateCashReport).toHaveBeenCalled();
-      expect(mockReportService.updateStockReport).toHaveBeenCalled();
+      products: [{ product_id: 1, qty: '5.00' }],
     });
 
-    it('should throw if already delivered', async () => {
-      mockRepo.findOne.mockResolvedValue({ ...mockOrder, status: 'delivered' });
+    it('delivers and applies side effects once, inside the transaction', async () => {
+      mockRepo.findOne
+        .mockResolvedValueOnce({ id: 1 }) // lock
+        .mockResolvedValueOnce(order()) // order with relations
+        .mockResolvedValueOnce(null) // delivery user target
+        .mockResolvedValueOnce(null) // creator target
+        .mockResolvedValueOnce({ id: 1, current_stock: '95.00' }); // stock report
 
-      await expect(service.deliverOrder(1)).rejects.toThrow(
-        BadRequestException,
+      const result = await service.deliverOrder(1, 2, 300, 0, undefined);
+
+      expect(result.success).toBe(true);
+      expect(mockQr.commitTransaction).toHaveBeenCalled();
+      expect(mockRepo.findOne.mock.calls[0][0]).toMatchObject({
+        lock: { mode: 'pessimistic_write' },
+      });
+      expect(mockReportService.updateStockReport).toHaveBeenCalledWith(
+        1,
+        5,
+        0,
+        95,
+        mockQr.manager,
       );
+    });
+
+    it('rejects a second delivery of the same order', async () => {
+      mockRepo.findOne
+        .mockResolvedValueOnce({ id: 1 })
+        .mockResolvedValueOnce({ ...order(), status: 'delivered' });
+
+      await expect(
+        service.deliverOrder(1, 2, 300, 0, undefined),
+      ).rejects.toThrow('already delivered');
+      expect(mockQr.rollbackTransaction).toHaveBeenCalled();
+      expect(mockQr.commitTransaction).not.toHaveBeenCalled();
+    });
+
+    it('throws if the order does not exist', async () => {
+      mockRepo.findOne.mockResolvedValueOnce(null);
+      await expect(
+        service.deliverOrder(999, 2, 0, 0, undefined),
+      ).rejects.toThrow(NotFoundException);
+    });
+
+    it('fails instead of driving stock negative', async () => {
+      mockRepo.findOne
+        .mockResolvedValueOnce({ id: 1 })
+        .mockResolvedValueOnce(order());
+      qb.execute.mockResolvedValueOnce({ affected: 0 });
+
+      await expect(
+        service.deliverOrder(1, 2, 300, 0, undefined),
+      ).rejects.toThrow('insufficient stock');
       expect(mockQr.rollbackTransaction).toHaveBeenCalled();
     });
 
-    it('should throw if order not found', async () => {
-      mockRepo.findOne.mockResolvedValue(null);
+    it('decrements stock once per product, summing paid and free lines', async () => {
+      mockRepo.findOne
+        .mockResolvedValueOnce({ id: 1 })
+        .mockResolvedValueOnce({
+          ...order(),
+          products: [
+            { product_id: 1, qty: '5.00' },
+            { product_id: 1, qty: '3.00' },
+          ],
+        })
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({ id: 1, current_stock: 92 });
 
-      await expect(service.deliverOrder(999)).rejects.toThrow(
-        NotFoundException,
+      await service.deliverOrder(1, 2, 300, 0, undefined);
+
+      expect(qb.execute).toHaveBeenCalledTimes(1);
+      expect(qb.where).toHaveBeenCalledWith(
+        'id = :productId AND current_stock >= :qty',
+        { productId: 1, qty: 8 },
       );
     });
   });
 
-  describe('collectPayment', () => {
-    const mockDeliveredOrder = {
+  describe('deliverOrder: sales target credit', () => {
+    const order = (commission: number, creatorId: number, total = 10000) => ({
       id: 1,
-      status: 'delivered',
-      total_sale: 500,
-      payment: 200,
-      due: 300,
-      discount: 0,
-      shop: { id: 1 },
-      delivered_by: { id: 2 },
+      status: 'undelivered',
+      total_sale: total,
+      payment: 0,
+      due: total,
+      shop: { id: 1, commission },
+      created_by: { id: creatorId },
+      products: [{ product_id: 1, qty: 1 }],
+    });
+
+    const deliver = async (
+      o: ReturnType<typeof order>,
+      targets: ({ id: number } | null)[],
+    ) => {
+      mockRepo.findOne
+        .mockResolvedValueOnce({ id: 1 })
+        .mockResolvedValueOnce(o);
+      for (const t of targets) mockRepo.findOne.mockResolvedValueOnce(t);
+      mockRepo.findOne.mockResolvedValueOnce({ id: 1, current_stock: 10 });
+      await service.deliverOrder(1, 2, 0, 0, undefined);
     };
 
-    it('should collect payment successfully', async () => {
-      mockRepo.findOne.mockResolvedValue({ ...mockDeliveredOrder });
-
-      const result = await service.collectPayment(
-        1,
-        { amount: 100, discount: 0 },
-        1,
+    const targetIncrements = () =>
+      (mockRepo.increment.mock.calls as unknown[][]).filter(
+        (c) => c[1] === 'achived_amnt',
       );
-      expect(result.success).toBe(true);
+
+    it('credits the full amount when creator and delivery user are the same', async () => {
+      await deliver(order(60, 2), [{ id: 10 }]);
+      expect(targetIncrements()).toEqual([[{ id: 10 }, 'achived_amnt', 6000]]);
+    });
+
+    it('splits 50/50 between delivery user and creator', async () => {
+      await deliver(order(40, 3), [{ id: 10 }, { id: 11 }]);
+      expect(targetIncrements()).toEqual([
+        [{ id: 10 }, 'achived_amnt', 2000],
+        [{ id: 11 }, 'achived_amnt', 2000],
+      ]);
+    });
+
+    it('gives the odd unit to the creator so the split adds up', async () => {
+      await deliver(order(100, 3, 2501), [{ id: 10 }, { id: 11 }]);
+      expect(targetIncrements()).toEqual([
+        [{ id: 10 }, 'achived_amnt', 1250],
+        [{ id: 11 }, 'achived_amnt', 1251],
+      ]);
+    });
+
+    it('only looks for running targets covering today', async () => {
+      await deliver(order(100, 2), [null]);
+      const targetQuery = mockRepo.findOne.mock.calls[2][0] as {
+        where: Record<string, unknown>;
+      };
+      expect(targetQuery.where).toHaveProperty('start_date');
+      expect(targetQuery.where).toHaveProperty('end_date');
+      expect(targetIncrements()).toEqual([]);
+    });
+  });
+
+  describe('collectPayment', () => {
+    const delivered = () => ({
+      id: 1,
+      status: 'delivered',
+      total_sale: '50000.00',
+      payment: '0.00',
+      due: '300.00',
+      discount: '0.00',
+      shop: { id: 1 },
+    });
+
+    it('counts the discount toward collection in the cash report', async () => {
+      mockRepo.findOne
+        .mockResolvedValueOnce({ id: 1 }) // lock
+        .mockResolvedValueOnce(delivered())
+        .mockResolvedValueOnce({ id: 5, name: 'Discount' }); // category
+
+      await service.collectPayment(1, { amount: 295, discount: 5 }, 1);
+
+      expect(mockReportService.updateCashReport).toHaveBeenCalledWith(
+        'collection',
+        300,
+        mockQr.manager,
+      );
+      expect(mockReportService.updateCashReport).toHaveBeenCalledWith(
+        'expense',
+        5,
+        mockQr.manager,
+      );
       expect(mockQr.commitTransaction).toHaveBeenCalled();
     });
 
-    it('should throw if amount exceeds due', async () => {
-      mockRepo.findOne.mockResolvedValue({ ...mockDeliveredOrder });
+    it('locks the order before checking the due', async () => {
+      mockRepo.findOne
+        .mockResolvedValueOnce({ id: 1 })
+        .mockResolvedValueOnce(delivered());
+      await service.collectPayment(1, { amount: 100 }, 1);
+      expect(mockRepo.findOne.mock.calls[0][0]).toMatchObject({
+        lock: { mode: 'pessimistic_write' },
+      });
+    });
 
+    it('throws if amount exceeds due', async () => {
+      mockRepo.findOne
+        .mockResolvedValueOnce({ id: 1 })
+        .mockResolvedValueOnce(delivered());
       await expect(
         service.collectPayment(1, { amount: 999 }, 1),
       ).rejects.toThrow(BadRequestException);
     });
 
-    it('should throw if discount exceeds 2% of due', async () => {
-      mockRepo.findOne.mockResolvedValue({ ...mockDeliveredOrder });
-
-      // 2% of 300 = 6. Discount 10 should fail.
-      await expect(
-        service.collectPayment(1, { amount: 100, discount: 10 }, 1),
-      ).rejects.toThrow(BadRequestException);
-    });
-
-    it('should throw if order not delivered', async () => {
-      mockRepo.findOne.mockResolvedValue({
-        ...mockDeliveredOrder,
-        status: 'undelivered',
-      });
-
+    it('throws if the order is not delivered', async () => {
+      mockRepo.findOne
+        .mockResolvedValueOnce({ id: 1 })
+        .mockResolvedValueOnce({ ...delivered(), status: 'undelivered' });
       await expect(
         service.collectPayment(1, { amount: 100 }, 1),
       ).rejects.toThrow(BadRequestException);
     });
   });
 
-  describe('deliverOrder — customer commission on target', () => {
-    it('should apply customer commission 60% to target achived_amnt (same user)', async () => {
-      const order = {
-        id: 1,
-        status: 'undelivered',
-        total_sale: 10000,
-        payment: 5000,
-        due: 5000,
-        shop: { id: 1, commission: 60 },
-        delivered_by: { id: 2 },
-        created_by: { id: 2 }, // same user
-        products: [{ product_id: 1, qty: 10 }],
-      };
-
-      const targetRecord = {
-        id: 1,
-        achived_amnt: 0,
-        status: 'running',
-      };
-
-      mockRepo.findOne
-        .mockResolvedValueOnce(order) // order lookup
-        .mockResolvedValueOnce(targetRecord) // delivery user target
-        .mockResolvedValueOnce({ id: 1, stock: 90 }); // product for stock report
-
-      await service.deliverOrder(1);
-
-      // 10000 * 60% = 6000, same user gets full amount
-      expect(targetRecord.achived_amnt).toBe(6000);
-      expect(mockRepo.save).toHaveBeenCalledWith(
-        expect.objectContaining({ achived_amnt: 6000 }),
-      );
-    });
-
-    it('should apply customer commission 100% (default) to target', async () => {
-      const order = {
-        id: 2,
-        status: 'undelivered',
-        total_sale: 10000,
-        payment: 5000,
-        due: 5000,
-        shop: { id: 1, commission: 100 },
-        delivered_by: { id: 2 },
-        created_by: { id: 2 },
-        products: [{ product_id: 1, qty: 5 }],
-      };
-
-      const targetRecord = { id: 1, achived_amnt: 0, status: 'running' };
-
-      mockRepo.findOne
-        .mockResolvedValueOnce(order)
-        .mockResolvedValueOnce(targetRecord)
-        .mockResolvedValueOnce({ id: 1, stock: 95 });
-
-      await service.deliverOrder(2);
-
-      // 10000 * 100% = 10000
-      expect(targetRecord.achived_amnt).toBe(10000);
-    });
-
-    it('should split 50/50 with commission applied (different users)', async () => {
-      const order = {
-        id: 3,
-        status: 'undelivered',
-        total_sale: 10000,
-        payment: 5000,
-        due: 5000,
-        shop: { id: 1, commission: 40 },
-        delivered_by: { id: 2 },
-        created_by: { id: 3 }, // different user
-        products: [{ product_id: 1, qty: 5 }],
-      };
-
-      const deliveryTarget = { id: 1, achived_amnt: 0, status: 'running' };
-      const creatorTarget = { id: 2, achived_amnt: 0, status: 'running' };
-
-      mockRepo.findOne
-        .mockResolvedValueOnce(order) // order
-        .mockResolvedValueOnce(deliveryTarget) // delivery user target
-        .mockResolvedValueOnce(creatorTarget) // creator target
-        .mockResolvedValueOnce({ id: 1, stock: 95 }); // product
-
-      await service.deliverOrder(3);
-
-      // 10000 * 40% = 4000. Half = 2000 each.
-      expect(deliveryTarget.achived_amnt).toBe(2000);
-      expect(creatorTarget.achived_amnt).toBe(2000);
-    });
-
-    it('should apply commission 25% and handle odd split', async () => {
-      const order = {
-        id: 4,
-        status: 'undelivered',
-        total_sale: 10000,
-        payment: 0,
-        due: 10000,
-        shop: { id: 1, commission: 25 },
-        delivered_by: { id: 2 },
-        created_by: { id: 3 },
-        products: [{ product_id: 1, qty: 1 }],
-      };
-
-      const deliveryTarget = { id: 1, achived_amnt: 0, status: 'running' };
-      const creatorTarget = { id: 2, achived_amnt: 0, status: 'running' };
-
-      mockRepo.findOne
-        .mockResolvedValueOnce(order)
-        .mockResolvedValueOnce(deliveryTarget)
-        .mockResolvedValueOnce(creatorTarget)
-        .mockResolvedValueOnce({ id: 1, stock: 99 });
-
-      await service.deliverOrder(4);
-
-      // 10000 * 25% = 2500. Half = 1250 each.
-      expect(deliveryTarget.achived_amnt).toBe(1250);
-      expect(creatorTarget.achived_amnt).toBe(1250);
-    });
-
-    it('should skip target update when commission is effectively 0', async () => {
-      const order = {
-        id: 5,
-        status: 'undelivered',
-        total_sale: 50,
-        payment: 0,
-        due: 50,
-        shop: { id: 1, commission: 1 },
-        delivered_by: { id: 2 },
-        created_by: { id: 2 },
-        products: [{ product_id: 1, qty: 1 }],
-      };
-
-      // 50 * 1% = 0.5 → rounds to 1, still > 0
-      const targetRecord = { id: 1, achived_amnt: 0, status: 'running' };
-
-      mockRepo.findOne
-        .mockResolvedValueOnce(order)
-        .mockResolvedValueOnce(targetRecord)
-        .mockResolvedValueOnce({ id: 1, stock: 99 });
-
-      await service.deliverOrder(5);
-
-      expect(targetRecord.achived_amnt).toBe(1);
-    });
-  });
-
   describe('deleteOrder', () => {
-    it('should delete undelivered order', async () => {
-      mockRepo.findOne.mockResolvedValue({ id: 1, status: 'undelivered' });
-
+    it('deletes an undelivered order', async () => {
+      mockRepo.findOne.mockResolvedValueOnce({ id: 1, status: 'undelivered' });
       const result = await service.deleteOrder(1);
       expect(result.success).toBe(true);
     });
 
-    it('should throw if order is delivered', async () => {
-      mockRepo.findOne.mockResolvedValue({ id: 1, status: 'delivered' });
-
+    it('throws if the order is delivered', async () => {
+      mockRepo.findOne.mockResolvedValueOnce({ id: 1, status: 'delivered' });
       await expect(service.deleteOrder(1)).rejects.toThrow(BadRequestException);
     });
 
-    it('should throw if not found', async () => {
-      mockRepo.findOne.mockResolvedValue(null);
+    it('throws if not found', async () => {
+      mockRepo.findOne.mockResolvedValueOnce(null);
       await expect(service.deleteOrder(999)).rejects.toThrow(NotFoundException);
     });
   });

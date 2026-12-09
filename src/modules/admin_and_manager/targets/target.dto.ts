@@ -25,6 +25,7 @@ export class CreateTargetDto {
     { maxDecimalPlaces: 0 },
     { message: 'Target amount must be a number' },
   )
+  @Min(1, { message: 'Target amount must be at least 1' })
   targeted_amnt: number;
 
   @ApiProperty({ example: '2026-04-01' })
@@ -49,6 +50,7 @@ export class CreateTargetDto {
   @Max(100, {
     message: 'Commission percentage must be less than or equal to 100',
   })
+  @Min(0.0001, { message: 'Commission percentage must be greater than 0.0001' })
   commission_percentage: number;
 }
 
@@ -60,6 +62,7 @@ export class UpdateTargetDto {
     { maxDecimalPlaces: 0 },
     { message: 'Target amount must be a number' },
   )
+  @Min(1, { message: 'Target amount must be at least 1' })
   targeted_amnt?: number;
 
   @ApiPropertyOptional({ example: '2026-04-01' })

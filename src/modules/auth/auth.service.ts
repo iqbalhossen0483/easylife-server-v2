@@ -1,4 +1,5 @@
 import { TenantDatabaseService } from '@/database/tenant-datasource.manager';
+import { blacklistKey } from '@/guards/AuthGaurd';
 import { UserEntity } from '@/entites/user.entity';
 import { RedisService } from '@/services/redis.service';
 import { JWT_Payload } from '@/types/common';
@@ -6,6 +7,7 @@ import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import bcrypt from 'bcryptjs';
+import { randomUUID } from 'crypto';
 import type { Response } from 'express';
 import { FindOptionsWhere } from 'typeorm';
 import { LoginDto } from './auth.dto';
@@ -25,7 +27,7 @@ export class AuthService {
       tenantId: tenantId,
       phone: user.phone,
       designation: user.designation,
-      jti: Date.now(),
+      jti: randomUUID(),
     });
     return token;
   }
@@ -79,14 +81,22 @@ export class AuthService {
     };
   }
 
-  async logout(res: Response, token: string) {
+  private async logoutToken(token: string) {
     const decode = this.jwtService.decode<JWT_Payload>(token);
-    if (decode.exp) {
-      const key = `blacklist:${decode.jti}`;
+    if (decode?.exp && decode.jti) {
       const now = Math.floor(Date.now() / 1000);
-      const remaingTime = decode.exp - now;
-      await this.redisService.set(key, '1', remaingTime);
+      // EX must be >= 1; a token at its expiry boundary still gets blacklisted.
+      const remainingTime = Math.max(1, decode.exp - now);
+      await this.redisService.set(
+        blacklistKey(decode.tenantId, decode.jti),
+        '1',
+        remainingTime,
+      );
     }
+  }
+
+  async logout(res: Response, token: string) {
+    await this.logoutToken(token);
 
     // clear cookie
     res.clearCookie('token');
@@ -96,21 +106,13 @@ export class AuthService {
     };
   }
 
-  async getProfile(res: Response, currentToken: string) {
+  async getProfile(res: Response) {
     const database = await this.tenantDatabaseService.getDataDatabase();
     const tenantId = this.tenantDatabaseService.getTenantId();
     const currentUserId = this.tenantDatabaseService.getCurrentUserId();
 
-    // check if token is valid
-    const decode = this.jwtService.decode<JWT_Payload>(currentToken);
-    if (!decode || !decode.exp || decode.exp < Math.floor(Date.now() / 1000)) {
-      throw new UnauthorizedException('Authentication failed');
-    }
-    const key = `blacklist:${decode.jti}`;
-    const blacklist = await this.redisService.get(key);
-    if (blacklist) {
-      throw new UnauthorizedException('Authentication failed');
-    }
+    // Signature, expiry and the logout blacklist of the token are already
+    // checked by AuthGaurd before this runs.
 
     const userRepo = await this.tenantDatabaseService.getRepository(UserEntity);
     const user = await userRepo.findOne({

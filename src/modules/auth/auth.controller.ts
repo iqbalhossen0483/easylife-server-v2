@@ -25,10 +25,7 @@ export class AuthController {
 
   @UseGuards(AuthGaurd)
   @Get('get-profile')
-  getProfile(
-    @Res({ passthrough: true }) res: Response,
-    @UserToken() token: string,
-  ) {
-    return this.authService.getProfile(res, token);
+  getProfile(@Res({ passthrough: true }) res: Response) {
+    return this.authService.getProfile(res);
   }
 }

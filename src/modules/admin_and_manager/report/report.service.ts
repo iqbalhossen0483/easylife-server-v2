@@ -360,7 +360,7 @@ export class ReportService {
             total_amount: 0,
           };
         }
-        productSales[key].total_qty += item.qty;
+        productSales[key].total_qty += Number(item.qty);
         productSales[key].total_amount += Number(item.total);
       }
     }

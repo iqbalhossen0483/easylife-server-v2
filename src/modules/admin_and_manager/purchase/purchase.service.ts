@@ -45,16 +45,6 @@ export class PurchaseService {
     const paymentAmount = payload.payment ?? 0;
     const dueAmount = payload.total_amount - paymentAmount;
 
-    // validate user have enough balance
-    const userRepo = await this.tenantDbService.getRepository(UserEntity);
-    const user = await userRepo.findOne({
-      where: { id: currentUserId },
-    });
-    if (!user) throw new NotFoundException('User not found');
-
-    if (user.have_money < paymentAmount) {
-      throw new BadRequestException('You have insufficient balance');
-    }
     // validate payment amount
     if (paymentAmount > payload.total_amount) {
       throw new BadRequestException(
@@ -73,8 +63,9 @@ export class PurchaseService {
         throw new NotFoundException(`Product with #${p.product_id} not found`);
       }
 
-      // validate product price * qty = total
-      if (p.price * p.qty !== p.total) {
+      // validate product price * qty = total (tolerance: float math, e.g.
+      // 1.1 * 3 = 3.3000000000000003)
+      if (Math.abs(p.price * p.qty - p.total) > 0.01) {
         throw new BadRequestException(
           'Product price * qty does not match total',
         );
@@ -88,11 +79,6 @@ export class PurchaseService {
       return pp;
     });
     const products = await Promise.all(purchaseProducts);
-    const purchaseProductRepo = await this.tenantDbService.getRepository(
-      PurchaseProductEntity,
-    );
-
-    await purchaseProductRepo.save(products);
 
     // validate total product price matches total amount
     const calculatedTotal = payload.products.reduce(
@@ -113,6 +99,19 @@ export class PurchaseService {
       const productRepo = qr.manager.getRepository(ProductEntity);
       const supRepo = qr.manager.getRepository(SupplierEntity);
 
+      // Check the payer's balance under lock, so concurrent purchases can't
+      // both spend the same money.
+      if (paymentAmount > 0) {
+        const payer = await qr.manager.getRepository(UserEntity).findOne({
+          where: { id: currentUserId },
+          lock: { mode: 'pessimistic_write' },
+        });
+        if (!payer) throw new NotFoundException('User not found');
+        if (Number(payer.have_money) < paymentAmount) {
+          throw new BadRequestException('You have insufficient balance');
+        }
+      }
+
       const purchase = purchaseRepo.create({
         supplier,
         purchased_by: { id: currentUserId } as UserEntity,
@@ -121,10 +120,14 @@ export class PurchaseService {
         due: dueAmount,
         payment_info: payload.payment_info,
         files: fileNames.length > 0 ? fileNames : undefined,
-        products: products,
       });
-
       await purchaseRepo.save(purchase);
+
+      // Product lines are written in the same transaction, after validation,
+      // so a failed purchase can't leave orphan rows behind.
+      for (const pp of products) pp.purchase = purchase;
+      await qr.manager.getRepository(PurchaseProductEntity).save(products);
+      purchase.products = products;
 
       // Update supplier financials
       await supRepo.increment(
@@ -191,7 +194,7 @@ export class PurchaseService {
             item.product_id,
             0,
             item.qty,
-            product.current_stock,
+            Number(product.current_stock),
             qr.manager,
           );
         }
@@ -206,7 +209,6 @@ export class PurchaseService {
       };
     } catch (err) {
       await qr.rollbackTransaction();
-      console.log(err);
       throw err;
     } finally {
       await qr.release();
@@ -260,36 +262,50 @@ export class PurchaseService {
     payload: PaySupplierDto,
     currentUserId: number,
   ) {
-    const purchaseRepo =
-      await this.tenantDbService.getRepository(PurchaseEntity);
-    const purchase = await purchaseRepo.findOne({
-      where: { id: purchaseId },
-      relations: { supplier: true },
-    });
-    if (!purchase) throw new NotFoundException('Purchase not found');
-
-    if (payload.amount > purchase.due) {
-      throw new BadRequestException(
-        `Payment amount cannot be greater than due amount (${purchase.due})`,
-      );
-    }
-
     if (payload.amount <= 0) {
       throw new BadRequestException('Amount must be greater than 0');
-    }
-
-    // check user balance
-    const userRepo = await this.tenantDbService.getRepository(UserEntity);
-    const user = await userRepo.findOne({ where: { id: currentUserId } });
-    if (!user) throw new NotFoundException('User not found');
-    if (user.have_money < payload.amount) {
-      throw new BadRequestException('Insufficient balance');
     }
 
     const qr = await this.tenantDbService.createQueryRunner();
     await qr.connect();
     await qr.startTransaction();
     try {
+      // Lock the purchase and the payer, then validate against current values:
+      // two concurrent payments can't both pay the same due or spend the
+      // same balance.
+      const purchRepo = qr.manager.getRepository(PurchaseEntity);
+      const locked = await purchRepo.findOne({
+        where: { id: purchaseId },
+        select: { id: true },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!locked) throw new NotFoundException('Purchase not found');
+      const purchase = await purchRepo.findOne({
+        where: { id: purchaseId },
+        // The supplier may have been soft-deleted; its due must still be payable.
+        relations: { supplier: true },
+        withDeleted: true,
+      });
+      if (!purchase || !purchase.supplier) {
+        throw new NotFoundException('Purchase not found');
+      }
+
+      if (payload.amount > Number(purchase.due)) {
+        throw new BadRequestException(
+          `Payment amount cannot be greater than due amount (${purchase.due})`,
+        );
+      }
+
+      const userRepo = qr.manager.getRepository(UserEntity);
+      const user = await userRepo.findOne({
+        where: { id: currentUserId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!user) throw new NotFoundException('User not found');
+      if (Number(user.have_money) < payload.amount) {
+        throw new BadRequestException('Insufficient balance');
+      }
+
       // Create payment record
       const pcRepo = qr.manager.getRepository(PurchaseCollectionEntity);
       const collection = pcRepo.create({
@@ -302,10 +318,12 @@ export class PurchaseService {
       await pcRepo.save(collection);
 
       // Update purchase
-      const purchRepo = qr.manager.getRepository(PurchaseEntity);
       purchase.payment = Number(purchase.payment) + payload.amount;
       purchase.due = Number(purchase.due) - payload.amount;
-      await purchRepo.save(purchase);
+      await purchRepo.update(
+        { id: purchase.id },
+        { payment: purchase.payment, due: purchase.due },
+      );
 
       // Update supplier
       const supRepo = qr.manager.getRepository(SupplierEntity);
@@ -321,19 +339,14 @@ export class PurchaseService {
       );
 
       // Update sender balance
-      const userRepo = qr.manager.getRepository(UserEntity);
       await userRepo.decrement(
         { id: currentUserId },
         'have_money',
         payload.amount,
       );
 
-      // Update cash reports
-      await this.reportService.updateCashReport(
-        'purchase',
-        payload.amount,
-        qr.manager,
-      );
+      // Update cash reports. Only the cash paid out: the purchase itself was
+      // already added to 'purchase' in full when it was created.
       await this.reportService.updateCashReport(
         'payment',
         payload.amount,

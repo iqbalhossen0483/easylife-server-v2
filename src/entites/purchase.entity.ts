@@ -1,11 +1,13 @@
 import {
   Column,
   CreateDateColumn,
+  DeleteDateColumn,
   Entity,
   JoinColumn,
   ManyToOne,
   OneToMany,
   PrimaryGeneratedColumn,
+  UpdateDateColumn,
 } from 'typeorm';
 import { ProductEntity } from './product.entity';
 import { SupplierEntity } from './supplier.entity';
@@ -48,10 +50,10 @@ export class PurchaseEntity {
   @CreateDateColumn({ name: 'created_at' })
   created_at!: Date;
 
-  @CreateDateColumn({ name: 'updated_at' })
+  @UpdateDateColumn({ name: 'updated_at' })
   updated_at!: Date;
 
-  @CreateDateColumn({ name: 'deleted_at' })
+  @DeleteDateColumn({ name: 'deleted_at' })
   deleted_at!: Date;
 }
 

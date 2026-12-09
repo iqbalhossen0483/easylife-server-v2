@@ -15,6 +15,10 @@ import moment from 'moment';
 import { FindOptionsWhere, In } from 'typeorm';
 import { CreateTargetDto, GetTargetDto, UpdateTargetDto } from './target.dto';
 
+/** commission_percentage is a percentage (validated 0-100), not a fraction. */
+export const commissionFor = (amount: number, percentage: number) =>
+  Math.round(Number(amount) * Number(percentage)) / 100;
+
 @Injectable()
 export class TargetService {
   constructor(
@@ -70,9 +74,10 @@ export class TargetService {
       target.status = CommissionStatus.RUNNING;
     }
 
-    const commissionAmount =
-      payload.targeted_amnt * payload.commission_percentage;
-    target.commission_amount = commissionAmount;
+    target.commission_amount = commissionFor(
+      payload.targeted_amnt,
+      payload.commission_percentage,
+    );
 
     target.user = user;
     target.created_by = { id: currentUserId } as UserEntity;
@@ -105,9 +110,13 @@ export class TargetService {
 
     const target = await targetRepo.findOne({
       where: { id: targetCommissionId },
+      relations: { user: true },
     });
     if (!target) {
       throw new NotFoundException('Target not found');
+    }
+    if (!target.user) {
+      throw new NotFoundException('User not found');
     }
     const targetUser = await this.getUser({ id: target.user.id });
     if (!targetUser) {
@@ -121,20 +130,12 @@ export class TargetService {
       throw new BadRequestException('Target already failed');
     }
 
-    let startDate = moment(target.start_date, 'YYYY-MM-DD');
-    let endDate = moment(target.end_date, 'YYYY-MM-DD');
-
-    if (payload.start_date) {
-      startDate = moment(payload.start_date, 'YYYY-MM-DD');
-      if (startDate.isAfter(endDate)) {
-        throw new BadRequestException('Start date must be before end date');
-      }
-    }
-    if (payload.end_date) {
-      endDate = moment(payload.end_date, 'YYYY-MM-DD');
-      if (startDate.isAfter(endDate)) {
-        throw new BadRequestException('Start date must be before end date');
-      }
+    // Resolve both dates first, then validate once, so moving a target to a
+    // new range (new start after the old end) is not wrongly rejected.
+    const startDate = moment(payload.start_date ?? target.start_date);
+    const endDate = moment(payload.end_date ?? target.end_date);
+    if (startDate.isAfter(endDate)) {
+      throw new BadRequestException('Start date must be before end date');
     }
 
     const targeted_amnt = Number(payload.targeted_amnt ?? target.targeted_amnt);
@@ -142,8 +143,10 @@ export class TargetService {
       payload.commission_percentage ?? target.commission_percentage,
     );
     if (payload.targeted_amnt || payload.commission_percentage) {
-      const commissionAmount = targeted_amnt * commission_percentage;
-      target.commission_amount = commissionAmount;
+      target.commission_amount = commissionFor(
+        targeted_amnt,
+        commission_percentage,
+      );
     }
 
     target.start_date = startDate.toDate();
@@ -306,31 +309,42 @@ export class TargetService {
   }
 
   async approveCommission(commissionId: number) {
-    const pcRepo = await this.tenantDatabaseService.getRepository(
-      PendingCommissionEntity,
-    );
-    const userRepo = await this.tenantDatabaseService.getRepository(UserEntity);
+    const qr = await this.tenantDatabaseService.createQueryRunner();
+    await qr.connect();
+    await qr.startTransaction();
+    try {
+      const pcRepo = qr.manager.getRepository(PendingCommissionEntity);
+      const userRepo = qr.manager.getRepository(UserEntity);
 
-    const pending = await pcRepo.findOne({
-      where: { id: commissionId },
-      relations: { user: true, target: true },
-    });
-    if (!pending) throw new NotFoundException('Pending commission not found');
+      const pending = await pcRepo.findOne({
+        where: { id: commissionId },
+        relations: { user: true },
+      });
+      if (!pending) throw new NotFoundException('Pending commission not found');
+      if (!pending.user) {
+        throw new BadRequestException(
+          'The user for this commission no longer exists',
+        );
+      }
 
-    // Add commission to user balance
-    await userRepo.increment(
-      { id: pending.user.id },
-      'have_money',
-      pending.commission,
-    );
-    await userRepo.increment(
-      { id: pending.user.id },
-      'incentive',
-      pending.commission,
-    );
+      // Deleting the pending row claims it: a concurrent approval blocks on
+      // the row, then deletes nothing and fails, so the user is paid once.
+      const claimed = await pcRepo.delete({ id: commissionId });
+      if (claimed.affected !== 1) {
+        throw new NotFoundException('Pending commission not found');
+      }
 
-    // Remove pending record
-    await pcRepo.delete({ id: commissionId });
+      const amount = Number(pending.commission);
+      await userRepo.increment({ id: pending.user.id }, 'have_money', amount);
+      await userRepo.increment({ id: pending.user.id }, 'incentive', amount);
+
+      await qr.commitTransaction();
+    } catch (err) {
+      await qr.rollbackTransaction();
+      throw err;
+    } finally {
+      await qr.release();
+    }
 
     return {
       success: true,
@@ -343,10 +357,10 @@ export class TargetService {
       PendingCommissionEntity,
     );
 
-    const pending = await pcRepo.findOne({ where: { id: commissionId } });
-    if (!pending) throw new NotFoundException('Pending commission not found');
-
-    await pcRepo.delete({ id: commissionId });
+    const removed = await pcRepo.delete({ id: commissionId });
+    if (removed.affected !== 1) {
+      throw new NotFoundException('Pending commission not found');
+    }
 
     return {
       success: true,

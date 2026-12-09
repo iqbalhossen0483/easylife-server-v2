@@ -10,6 +10,7 @@ import {
   PrimaryGeneratedColumn,
   UpdateDateColumn,
 } from 'typeorm';
+import { MONEY_COLUMN } from './columns';
 import { NotesEntity } from './notes.entity';
 import { Target } from './target.entity';
 
@@ -47,25 +48,25 @@ export class UserEntity {
   @Column({ name: 'delivered_order', default: 0 })
   delivered_order?: number;
 
-  @Column({ name: 'total_sale', default: 0 })
+  @Column({ name: 'total_sale', ...MONEY_COLUMN })
   total_sale!: number;
 
-  @Column({ name: 'due_sale', default: 0 })
+  @Column({ name: 'due_sale', ...MONEY_COLUMN })
   due_sale!: number;
 
-  @Column({ name: 'due_collection', default: 0 })
+  @Column({ name: 'due_collection', ...MONEY_COLUMN })
   due_collection!: number;
 
-  @Column({ name: 'get_salary', default: 0 })
+  @Column({ name: 'get_salary', ...MONEY_COLUMN })
   get_salary!: number;
 
-  @Column({ default: 0 })
+  @Column(MONEY_COLUMN)
   incentive!: number;
 
-  @Column({ name: 'have_money', default: 0 })
+  @Column({ name: 'have_money', ...MONEY_COLUMN })
   have_money!: number;
 
-  @Column({ default: 0 })
+  @Column(MONEY_COLUMN)
   debt!: number;
 
   @Column({ name: 'push_token', type: 'text', default: null })

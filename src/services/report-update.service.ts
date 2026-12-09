@@ -1,4 +1,3 @@
-import { TenantDatabaseService } from '@/database/tenant-datasource.manager';
 import {
   DailyCashReportEntity,
   DailyStockReportEntity,
@@ -8,6 +7,7 @@ import {
   YearlyStockReportEntity,
 } from '@/entites/report.entity';
 import { Injectable } from '@nestjs/common';
+import moment from 'moment';
 import { EntityManager } from 'typeorm';
 
 type CashField =
@@ -19,18 +19,20 @@ type CashField =
   | 'cash_in'
   | 'payment';
 
+/**
+ * Report writes must always run inside the caller's transaction, so the caller
+ * passes its EntityManager (qr.manager). There is deliberately no fallback that
+ * opens a connection of its own: an unreleased QueryRunner leaks a pooled
+ * connection per call.
+ */
 @Injectable()
 export class ReportUpdateService {
-  constructor(private readonly tenantDbService: TenantDatabaseService) {}
-
-  async updateCashReport(
-    field: CashField,
-    amount: number,
-    manager?: EntityManager,
-  ) {
-    const mgr = manager ?? (await this.getManager());
+  async updateCashReport(field: CashField, amount: number, mgr: EntityManager) {
     const now = new Date();
-    const dateStr = now.toISOString().split('T')[0];
+    // Local (Asia/Dhaka) date, consistent with month/year below.
+    // toISOString() gave the UTC date, so 00:00-06:00 sales landed on the
+    // previous day's row but the current month's row.
+    const dateStr = moment(now).format('YYYY-MM-DD');
     const month = now.getMonth() + 1;
     const year = now.getFullYear();
 
@@ -145,13 +147,12 @@ export class ReportUpdateService {
     soldQty: number,
     purchasedQty: number,
     remainingStock: number,
-    manager?: EntityManager,
+    mgr: EntityManager,
   ) {
     soldQty = Number(soldQty);
     purchasedQty = Number(purchasedQty);
     remainingStock = Number(remainingStock);
 
-    const mgr = manager ?? (await this.getManager());
     const today = new Date();
     const month = today.getMonth() + 1;
     const year = today.getFullYear();
@@ -247,11 +248,5 @@ export class ReportUpdateService {
     yearly.purchased = Number(yearly.purchased) + purchasedQty;
     yearly.remaining_stock = remainingStock;
     await yearlyRepo.save(yearly);
-  }
-
-  private async getManager(): Promise<EntityManager> {
-    const qr = await this.tenantDbService.createQueryRunner();
-    await qr.connect();
-    return qr.manager;
   }
 }

@@ -55,21 +55,34 @@ export class ExpenseService {
       status: isAdmin ? ExpenseStatus.APPROVED : ExpenseStatus.PENDING,
     });
 
-    if (isAdmin) {
+    if (!isAdmin) {
+      await expenseRepo.save(expense);
+    } else {
+      // Super admin: record, debit the balance and update the cash reports
+      // atomically, on one connection that is always released.
       expense.approved_by = { id: currentUserId } as UserEntity;
       expense.approved_at = new Date();
-    }
 
-    await expenseRepo.save(expense);
-
-    // If admin, immediately update user balance and cash reports
-    if (isAdmin) {
-      await userRepo.decrement(
-        { id: currentUserId },
-        'have_money',
-        payload.amount,
-      );
-      await this.reportService.updateCashReport('expense', payload.amount);
+      const qr = await this.tenantDbService.createQueryRunner();
+      await qr.connect();
+      await qr.startTransaction();
+      try {
+        await qr.manager.getRepository(ExpenseEntity).save(expense);
+        await qr.manager
+          .getRepository(UserEntity)
+          .decrement({ id: currentUserId }, 'have_money', payload.amount);
+        await this.reportService.updateCashReport(
+          'expense',
+          payload.amount,
+          qr.manager,
+        );
+        await qr.commitTransaction();
+      } catch (err) {
+        await qr.rollbackTransaction();
+        throw err;
+      } finally {
+        await qr.release();
+      }
     }
 
     return {
@@ -101,10 +114,19 @@ export class ExpenseService {
       const expRepo = qr.manager.getRepository(ExpenseEntity);
       const userRepo = qr.manager.getRepository(UserEntity);
 
-      expense.status = ExpenseStatus.APPROVED;
-      expense.approved_by = { id: currentUserId } as UserEntity;
-      expense.approved_at = new Date();
-      await expRepo.save(expense);
+      // Conditional update: only one of two concurrent approve/reject calls
+      // can move the expense out of PENDING, so the balance is debited once.
+      const approved = await expRepo.update(
+        { id: expenseId, status: ExpenseStatus.PENDING },
+        {
+          status: ExpenseStatus.APPROVED,
+          approved_by: { id: currentUserId } as UserEntity,
+          approved_at: new Date(),
+        },
+      );
+      if (approved.affected !== 1) {
+        throw new BadRequestException('Expense is not pending');
+      }
 
       // Update expense creator's balance
       const creatorId = expense.created_by.id;
@@ -141,9 +163,13 @@ export class ExpenseService {
       throw new BadRequestException('Expense is not pending');
     }
 
-    expense.status = ExpenseStatus.REJECTED;
-
-    await expenseRepo.save(expense);
+    const rejected = await expenseRepo.update(
+      { id: expenseId, status: ExpenseStatus.PENDING },
+      { status: ExpenseStatus.REJECTED },
+    );
+    if (rejected.affected !== 1) {
+      throw new BadRequestException('Expense is not pending');
+    }
 
     return {
       success: true,

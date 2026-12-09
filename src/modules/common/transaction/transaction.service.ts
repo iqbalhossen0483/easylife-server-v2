@@ -10,13 +10,14 @@ import {
   TransferPurpose,
 } from '@/entites/transaction.entity';
 import { Designation, UserEntity } from '@/entites/user.entity';
+import { ReportUpdateService } from '@/services/report-update.service';
 import {
   BadRequestException,
   ForbiddenException,
   Injectable,
-  Logger,
   NotFoundException,
 } from '@nestjs/common';
+import { EntityManager } from 'typeorm';
 import { BalanceTransferDto } from './transaction.dto';
 
 // Which roles can use which transfer purposes
@@ -41,9 +42,10 @@ const TRANSFER_ROLE_MAP: Record<TransferPurpose, Designation[]> = {
 
 @Injectable()
 export class TransactionService {
-  private readonly logger = new Logger(TransactionService.name);
-
-  constructor(private readonly tenantDbService: TenantDatabaseService) {}
+  constructor(
+    private readonly tenantDbService: TenantDatabaseService,
+    private readonly reportService: ReportUpdateService,
+  ) {}
 
   async initiateTransfer(
     payload: BalanceTransferDto,
@@ -112,22 +114,6 @@ export class TransactionService {
   }
 
   async acceptTransfer(transferId: number, currentUserId: number) {
-    const pendingRepo = await this.tenantDbService.getRepository(
-      PendingBalanceTransferEntity,
-    );
-
-    const pending = await pendingRepo.findOne({
-      where: { id: transferId },
-      relations: { from_user: true, to_user: true },
-    });
-    if (!pending) throw new NotFoundException('Pending transfer not found');
-
-    if (pending.to_user.id !== currentUserId) {
-      throw new BadRequestException(
-        'Only the recipient can accept this transfer',
-      );
-    }
-
     const qr = await this.tenantDbService.createQueryRunner();
     await qr.connect();
     await qr.startTransaction();
@@ -135,6 +121,53 @@ export class TransactionService {
       const txRepo = qr.manager.getRepository(TransactionEntity);
       const userRepo = qr.manager.getRepository(UserEntity);
       const pendRepo = qr.manager.getRepository(PendingBalanceTransferEntity);
+
+      // Lock the pending row: a concurrent accept/decline of the same
+      // transfer waits here and then finds it gone, so money moves once.
+      const lockedPending = await pendRepo.findOne({
+        where: { id: transferId },
+        select: { id: true },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!lockedPending) {
+        throw new NotFoundException('Pending transfer not found');
+      }
+      const pending = await pendRepo.findOne({
+        where: { id: transferId },
+        relations: { from_user: true, to_user: true },
+      });
+      if (!pending || !pending.from_user || !pending.to_user) {
+        throw new NotFoundException('Pending transfer not found');
+      }
+
+      if (pending.to_user.id !== currentUserId) {
+        throw new BadRequestException(
+          'Only the recipient can accept this transfer',
+        );
+      }
+
+      const amount = Number(pending.amount);
+      const senderId = pending.from_user.id;
+      const receiverId = pending.to_user.id;
+
+      // Re-check the sender's balance now, under lock: it was only checked
+      // when the transfer was initiated, and several transfers can be pending.
+      const sender = await userRepo.findOne({
+        where: { id: senderId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!sender) throw new NotFoundException('Sender user not found');
+      if (pending.purpose === TransferPurpose.DEBT_PAYMENT) {
+        if (Number(sender.debt) < amount) {
+          throw new BadRequestException(
+            "Sender's debt is lower than this payment",
+          );
+        }
+      } else if (Number(sender.have_money) < amount) {
+        throw new BadRequestException(
+          'Sender no longer has enough balance for this transfer',
+        );
+      }
 
       // Create transaction record
       const transaction = txRepo.create({
@@ -146,10 +179,6 @@ export class TransactionService {
       });
       await txRepo.save(transaction);
 
-      const amount = Number(pending.amount);
-      const senderId = pending.from_user.id;
-      const receiverId = pending.to_user.id;
-
       switch (pending.purpose) {
         case TransferPurpose.BALANCE_TRANSFER:
           await userRepo.decrement({ id: senderId }, 'have_money', amount);
@@ -159,19 +188,34 @@ export class TransactionService {
         case TransferPurpose.SALARY:
           await userRepo.decrement({ id: senderId }, 'have_money', amount);
           await userRepo.increment({ id: receiverId }, 'get_salary', amount);
-          await this.createAutoExpense(pending.from_user, 'Salary', amount);
+          await this.createAutoExpense(
+            qr.manager,
+            pending.from_user,
+            'Salary',
+            amount,
+          );
           break;
 
         case TransferPurpose.INCENTIVE:
           await userRepo.decrement({ id: senderId }, 'have_money', amount);
           await userRepo.increment({ id: receiverId }, 'incentive', amount);
-          await this.createAutoExpense(pending.from_user, 'Incentive', amount);
+          await this.createAutoExpense(
+            qr.manager,
+            pending.from_user,
+            'Incentive',
+            amount,
+          );
           break;
 
         case TransferPurpose.COMMISSION:
           await userRepo.decrement({ id: senderId }, 'have_money', amount);
           await userRepo.increment({ id: receiverId }, 'incentive', amount);
-          await this.createAutoExpense(pending.from_user, 'Commission', amount);
+          await this.createAutoExpense(
+            qr.manager,
+            pending.from_user,
+            'Commission',
+            amount,
+          );
           break;
 
         case TransferPurpose.DEBT:
@@ -187,7 +231,10 @@ export class TransactionService {
       }
 
       // Remove pending record
-      await pendRepo.delete({ id: transferId });
+      const removed = await pendRepo.delete({ id: transferId });
+      if (removed.affected !== 1) {
+        throw new NotFoundException('Pending transfer not found');
+      }
 
       await qr.commitTransaction();
 
@@ -273,38 +320,43 @@ export class TransactionService {
     };
   }
 
+  /**
+   * Books salary/incentive/commission payouts as approved expenses, inside the
+   * caller's transaction, and adds them to the cash report. The category is
+   * created on first use (as the order discount category is).
+   */
   private async createAutoExpense(
+    manager: EntityManager,
     user: UserEntity,
     categoryName: string,
     amount: number,
   ) {
-    try {
-      const categoryRepo = await this.tenantDbService.getRepository(
-        ExpenseCategoryEntity,
-      );
-      const expenseRepo =
-        await this.tenantDbService.getRepository(ExpenseEntity);
+    const categoryRepo = manager.getRepository(ExpenseCategoryEntity);
+    const expenseRepo = manager.getRepository(ExpenseEntity);
 
-      const category = await categoryRepo.findOne({
-        where: { name: categoryName },
+    let category = await categoryRepo.findOne({
+      where: { name: categoryName },
+    });
+    if (!category) {
+      category = categoryRepo.create({
+        name: categoryName,
+        description: `Auto-created category for ${categoryName.toLowerCase()} transfers`,
+        created_by: { id: user.id } as UserEntity,
       });
-      if (!category) return;
-
-      const expense = expenseRepo.create({
-        type: category,
-        amount,
-        status: ExpenseStatus.APPROVED,
-        created_by: user,
-        approved_by: user,
-        approved_at: new Date(),
-        note: `Auto-created from ${categoryName.toLowerCase()} transfer`,
-      });
-      await expenseRepo.save(expense);
-    } catch (err) {
-      this.logger.error(
-        `Failed to create auto-expense for ${categoryName}`,
-        err instanceof Error ? err.stack : String(err),
-      );
+      await categoryRepo.save(category);
     }
+
+    const expense = expenseRepo.create({
+      type: category,
+      amount,
+      status: ExpenseStatus.APPROVED,
+      created_by: user,
+      approved_by: user,
+      approved_at: new Date(),
+      note: `Auto-created from ${categoryName.toLowerCase()} transfer`,
+    });
+    await expenseRepo.save(expense);
+
+    await this.reportService.updateCashReport('expense', amount, manager);
   }
 }

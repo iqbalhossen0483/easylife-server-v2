@@ -290,3 +290,96 @@
 //     });
 //   });
 // });
+
+// ---------------------------------------------------------------------------
+// acceptTransfer: locking, recipient check, balance re-check, single claim
+// ---------------------------------------------------------------------------
+import { TenantDatabaseService } from '@/database/tenant-datasource.manager';
+import { TransferPurpose } from '@/entites/transaction.entity';
+import { ReportUpdateService } from '@/services/report-update.service';
+import { BadRequestException, NotFoundException } from '@nestjs/common';
+import { TransactionService } from './transaction.service';
+
+describe('TransactionService.acceptTransfer', () => {
+  const repo = {
+    findOne: jest.fn(),
+    create: jest.fn((d: Record<string, unknown>) => ({ id: 1, ...d })),
+    save: jest.fn((d: unknown) => Promise.resolve(d)),
+    delete: jest.fn(),
+    increment: jest.fn(),
+    decrement: jest.fn(),
+  };
+  const qr = {
+    connect: jest.fn(),
+    startTransaction: jest.fn(),
+    commitTransaction: jest.fn(),
+    rollbackTransaction: jest.fn(),
+    release: jest.fn(),
+    manager: { getRepository: jest.fn(() => repo) },
+  };
+  const tenantDb = { createQueryRunner: jest.fn(() => Promise.resolve(qr)) };
+  const service = new TransactionService(
+    tenantDb as unknown as TenantDatabaseService,
+    { updateCashReport: jest.fn() } as unknown as ReportUpdateService,
+  );
+
+  const pending = () => ({
+    id: 5,
+    amount: '300.00',
+    purpose: TransferPurpose.BALANCE_TRANSFER,
+    from_user: { id: 1 },
+    to_user: { id: 2 },
+  });
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    repo.findOne.mockReset();
+    repo.delete.mockResolvedValue({ affected: 1 });
+  });
+
+  it('moves the balance once and commits', async () => {
+    repo.findOne
+      .mockResolvedValueOnce({ id: 5 }) // lock
+      .mockResolvedValueOnce(pending())
+      .mockResolvedValueOnce({ id: 1, have_money: '500.00' }); // sender
+
+    await service.acceptTransfer(5, 2);
+
+    expect(repo.findOne.mock.calls[0][0]).toMatchObject({
+      lock: { mode: 'pessimistic_write' },
+    });
+    expect(repo.decrement).toHaveBeenCalledWith({ id: 1 }, 'have_money', 300);
+    expect(repo.increment).toHaveBeenCalledWith({ id: 2 }, 'have_money', 300);
+    expect(qr.commitTransaction).toHaveBeenCalled();
+  });
+
+  it('fails when the transfer was already accepted (row gone)', async () => {
+    repo.findOne.mockResolvedValueOnce(null);
+    await expect(service.acceptTransfer(5, 2)).rejects.toThrow(
+      NotFoundException,
+    );
+    expect(repo.increment).not.toHaveBeenCalled();
+    expect(qr.rollbackTransaction).toHaveBeenCalled();
+    expect(qr.release).toHaveBeenCalled();
+  });
+
+  it('only the recipient can accept', async () => {
+    repo.findOne
+      .mockResolvedValueOnce({ id: 5 })
+      .mockResolvedValueOnce(pending());
+    await expect(service.acceptTransfer(5, 99)).rejects.toThrow(
+      BadRequestException,
+    );
+  });
+
+  it("re-checks the sender's balance at accept time", async () => {
+    repo.findOne
+      .mockResolvedValueOnce({ id: 5 })
+      .mockResolvedValueOnce(pending())
+      .mockResolvedValueOnce({ id: 1, have_money: '100.00' });
+    await expect(service.acceptTransfer(5, 2)).rejects.toThrow(
+      'no longer has enough balance',
+    );
+    expect(repo.decrement).not.toHaveBeenCalled();
+  });
+});

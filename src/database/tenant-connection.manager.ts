@@ -33,6 +33,8 @@ import {
   TransactionEntity,
 } from '@/entites/transaction.entity';
 import { UserEntity } from '@/entites/user.entity';
+import { MoneyColumnsToDecimal1785000000000 } from './tenant-migrations/1785000000000-MoneyColumnsToDecimal';
+import { FixPurchaseTimestamps1785000000100 } from './tenant-migrations/1785000000100-FixPurchaseTimestamps';
 import { Injectable, OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
@@ -70,6 +72,12 @@ export const TENANT_ENTITIES = [
   MonthlyStockReportEntity,
   YearlyStockReportEntity,
   DiscountEntity,
+];
+
+/** Applied to every tenant database on its first connection, in order. */
+export const TENANT_MIGRATIONS = [
+  MoneyColumnsToDecimal1785000000000,
+  FixPurchaseTimestamps1785000000100,
 ];
 
 @Injectable()
@@ -110,7 +118,10 @@ export class TenantConnectionManager implements OnModuleDestroy {
       password: this.configService.get<string>('DB_PASS'),
       database: dbName,
       entities: TENANT_ENTITIES,
-      synchronize: !isProd,
+      migrations: TENANT_MIGRATIONS,
+      // Never let initialize() synchronize: it would run before the migrations
+      // and drop/re-create columns whose type changed (losing their data).
+      synchronize: false,
       extra: {
         max: 10,
         min: 2,
@@ -119,6 +130,15 @@ export class TenantConnectionManager implements OnModuleDestroy {
     });
 
     await dataSource.initialize();
+    try {
+      // Migrations first (they convert data in place), then - outside
+      // production - synchronize to create anything that is still missing.
+      await dataSource.runMigrations({ transaction: 'each' });
+      if (!isProd) await dataSource.synchronize();
+    } catch (err) {
+      await dataSource.destroy();
+      throw err;
+    }
     this.dataSources.set(dbName, dataSource);
     return dataSource;
   }

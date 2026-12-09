@@ -9,6 +9,7 @@ import { Inject, Injectable } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import Redis from 'ioredis';
+import moment from 'moment';
 import { WINSTON_MODULE_NEST_PROVIDER } from 'nest-winston';
 import { LessThan, Repository } from 'typeorm';
 
@@ -23,7 +24,9 @@ export class ScheduledTasksService {
     private readonly connectionManager: TenantConnectionManager,
   ) {}
 
-  @Cron('0 18 * * *', { name: 'daily_tasks' })
+  // Midnight in Bangladesh. The explicit timeZone keeps it right even if the
+  // server clock is ever changed from Asia/Dhaka.
+  @Cron('0 0 * * *', { name: 'daily_tasks', timeZone: 'Asia/Dhaka' })
   async handleDailyTasks() {
     const lockKey = 'daily_tasks_lock';
     const lockAcquired = await this.redis.set(lockKey, '1', 'EX', 300, 'NX');
@@ -67,24 +70,19 @@ export class ScheduledTasksService {
       DailyCashReportEntity,
     );
 
-    const today = new Date();
-    const dateStr = today.toISOString().split('T')[0];
+    // Local (Asia/Dhaka) business date - toISOString() would give the UTC
+    // date, which at local midnight is still yesterday.
+    const dateStr = moment().format('YYYY-MM-DD');
 
     const existing = await repo.findOne({
       where: { date: new Date(dateStr) },
     });
     if (existing) return;
 
-    // Get yesterday's closing as today's opening
-    const yesterday = today;
-    yesterday.setDate(yesterday.getDate() - 1);
-    const yesterdayStr = yesterday.toISOString().split('T')[0];
-
-    const yesterdayReport = await repo.findOne({
-      where: { date: new Date(yesterdayStr) },
-    });
-
-    const opening = yesterdayReport ? Number(yesterdayReport.closing) : 0;
+    // Opening = closing of the most recent report (not just "yesterday": a
+    // day without activity has no row and would reset the opening to 0).
+    const [lastReport] = await repo.find({ order: { date: 'DESC' }, take: 1 });
+    const opening = lastReport ? Number(lastReport.closing) : 0;
 
     const report = repo.create({
       date: new Date(dateStr),
@@ -100,10 +98,6 @@ export class ScheduledTasksService {
       dbName,
       Target,
     );
-    const pcRepo = await this.connectionManager.getRepository(
-      dbName,
-      PendingCommissionEntity,
-    );
 
     // Find expired running targets
     const expiredTargets = await targetRepo.find({
@@ -114,37 +108,43 @@ export class ScheduledTasksService {
       relations: { user: true },
     });
 
+    const dataSource = await this.connectionManager.getDataSource(dbName);
     for (const target of expiredTargets) {
       const achieved = Number(target.achived_amnt);
       const targeted = Number(target.targeted_amnt);
-
-      // Mark as achieved or failed
-      target.status =
+      const status =
         achieved >= targeted
           ? CommissionStatus.ACHIVED
           : CommissionStatus.FAILED;
-      await targetRepo.save(target);
 
-      // Create pending commission for achieved targets
-      if (target.status === CommissionStatus.ACHIVED) {
+      // Status change and pending commission are one unit: if the commission
+      // insert failed after the status was saved, the target would no longer
+      // be RUNNING and its commission would never be created.
+      await dataSource.transaction(async (manager) => {
+        const updated = await manager
+          .getRepository(Target)
+          .update(
+            { id: target.id, status: CommissionStatus.RUNNING },
+            { status },
+          );
+        if (updated.affected !== 1) return; // already processed elsewhere
+        if (status !== CommissionStatus.ACHIVED) return;
+
+        const pcRepo = manager.getRepository(PendingCommissionEntity);
         const alreadyExists = await pcRepo.findOne({
           where: { target: { id: target.id } },
         });
-        if (alreadyExists) continue;
+        if (alreadyExists) return;
 
         const commission =
-          (Math.min(targeted, achieved) *
-            Number(target.commission_percentage)) /
-          100;
+          Math.round(
+            Math.min(targeted, achieved) * Number(target.commission_percentage),
+          ) / 100;
 
-        const pending = pcRepo.create({
-          user: target.user,
-          target,
-          commission,
-          achieved,
-        });
-        await pcRepo.save(pending);
-      }
+        await pcRepo.save(
+          pcRepo.create({ user: target.user, target, commission, achieved }),
+        );
+      });
     }
   }
 }

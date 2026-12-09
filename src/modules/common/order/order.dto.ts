@@ -2,6 +2,7 @@ import { OrderStatus } from '@/entites/order.entity';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import {
+  ArrayNotEmpty,
   IsArray,
   IsBoolean,
   IsEnum,
@@ -35,12 +36,14 @@ export class OrderProductItemDto {
   @IsNotEmpty({ message: 'Price is required' })
   @Type(() => Number)
   @IsNumber({ maxDecimalPlaces: 2 }, { message: 'Price must be a number' })
+  @Min(0, { message: 'Price cannot be negative' })
   price!: number;
 
   @ApiProperty({ example: 2500 })
   @IsNotEmpty({ message: 'Total is required' })
   @Type(() => Number)
   @IsNumber({ maxDecimalPlaces: 2 }, { message: 'Total must be a number' })
+  @Min(0, { message: 'Total cannot be negative' })
   total!: number;
 }
 
@@ -53,6 +56,7 @@ export class CreateOrderDto {
 
   @ApiProperty({ type: [OrderProductItemDto] })
   @IsArray({ message: 'Products must be an array' })
+  @ArrayNotEmpty({ message: 'At least one product is required' })
   @ValidateNested({ each: true })
   @Type(() => OrderProductItemDto)
   products!: OrderProductItemDto[];
@@ -61,12 +65,14 @@ export class CreateOrderDto {
   @IsNotEmpty({ message: 'Total sale is required' })
   @Type(() => Number)
   @IsNumber({ maxDecimalPlaces: 2 }, { message: 'Total sale must be a number' })
+  @Min(0, { message: 'Total sale cannot be negative' })
   total_sale!: number;
 
   @ApiPropertyOptional({ example: 2000 })
   @IsOptional()
   @Type(() => Number)
   @IsNumber({ maxDecimalPlaces: 2 }, { message: 'Payment must be a number' })
+  @Min(0, { message: 'Payment cannot be negative' })
   payment?: number;
 }
 
@@ -74,6 +80,7 @@ export class UpdateOrderDto {
   @ApiPropertyOptional({ type: [OrderProductItemDto] })
   @IsOptional()
   @IsArray({ message: 'Products must be an array' })
+  @ArrayNotEmpty({ message: 'At least one product is required' })
   @ValidateNested({ each: true })
   @Type(() => OrderProductItemDto)
   products?: OrderProductItemDto[];
@@ -82,12 +89,14 @@ export class UpdateOrderDto {
   @IsOptional()
   @Type(() => Number)
   @IsNumber({ maxDecimalPlaces: 2 }, { message: 'Total sale must be a number' })
+  @Min(0, { message: 'Total sale cannot be negative' })
   total_sale?: number;
 
   @ApiPropertyOptional({ example: 3000 })
   @IsOptional()
   @Type(() => Number)
   @IsNumber({ maxDecimalPlaces: 2 }, { message: 'Payment must be a number' })
+  @Min(0, { message: 'Payment cannot be negative' })
   payment?: number;
 }
 
@@ -148,6 +157,7 @@ export class CollectPaymentDto {
   @IsOptional()
   @Type(() => Number)
   @IsNumber({ maxDecimalPlaces: 2 }, { message: 'Discount must be a number' })
+  @Min(0, { message: 'Discount cannot be negative' })
   discount?: number;
 
   @ApiPropertyOptional({ example: 'Partial payment received' })
@@ -170,6 +180,7 @@ export class DeliverOrderDto {
   @IsOptional()
   @Type(() => Number)
   @IsNumber({ maxDecimalPlaces: 2 }, { message: 'Discount must be a number' })
+  @Min(0, { message: 'Discount cannot be negative' })
   discount?: number;
 
   @ApiPropertyOptional({ example: 'Delivered by John Doe' })

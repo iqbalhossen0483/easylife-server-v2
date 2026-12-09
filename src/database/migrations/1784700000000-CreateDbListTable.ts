@@ -21,7 +21,8 @@ export class CreateDbListTable1784700000000 implements MigrationInterface {
               generationStrategy: 'increment',
             },
             {
-              name: 'name',
+              // Must match DbListEntity.db_name (renamed from "name" in edd2bf7).
+              name: 'db_name',
               type: 'varchar',
               length: '40',
               isNullable: false,
@@ -186,12 +187,17 @@ export class CreateDbListTable1784700000000 implements MigrationInterface {
       }
     }
 
-    const hasName = await queryRunner.hasColumn(TABLE, 'name');
-    if (!hasName) {
+    // A table from an older schema may still call this column "name";
+    // RenameDbListNameToDbName1784800000000 renames it. Only add it when
+    // neither exists.
+    const hasDbName =
+      (await queryRunner.hasColumn(TABLE, 'db_name')) ||
+      (await queryRunner.hasColumn(TABLE, 'name'));
+    if (!hasDbName) {
       await queryRunner.addColumn(
         TABLE,
         new TableColumn({
-          name: 'name',
+          name: 'db_name',
           type: 'varchar',
           length: '40',
           isNullable: true,
@@ -201,13 +207,13 @@ export class CreateDbListTable1784700000000 implements MigrationInterface {
       // constraints below can be applied safely. Replace with real values
       // before relying on this column.
       await queryRunner.query(
-        `UPDATE "${TABLE}" SET "name" = 'tenant-' || id WHERE "name" IS NULL`,
+        `UPDATE "${TABLE}" SET "db_name" = 'tenant-' || id WHERE "db_name" IS NULL`,
       );
       await queryRunner.changeColumn(
         TABLE,
-        'name',
+        'db_name',
         new TableColumn({
-          name: 'name',
+          name: 'db_name',
           type: 'varchar',
           length: '40',
           isNullable: false,

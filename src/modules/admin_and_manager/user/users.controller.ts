@@ -61,16 +61,20 @@ export class UsersController {
   async update(
     @Param('id', ParseIntPipe) id: number,
     @Body() payload: UpdateUserDto,
+    @CurrentUser() user: JWT_Payload,
     @UploadedFile() file?: Express.Multer.File,
   ) {
     if (file) {
       payload.profile = file.filename;
     }
-    return this.usersService.updateUser(id, payload);
+    return this.usersService.updateUser(id, payload, user.sub);
   }
 
   @Delete('/delete/:id')
-  async delete(@Param('id', ParseIntPipe) id: number) {
-    return this.usersService.softDeleteUser(id);
+  async delete(
+    @Param('id', ParseIntPipe) id: number,
+    @CurrentUser() user: JWT_Payload,
+  ) {
+    return this.usersService.softDeleteUser(id, user.sub);
   }
 }

@@ -7,7 +7,7 @@ export interface JWT_Payload extends JwtPayload {
   sub: number;
   phone: string;
   designation: Designation;
-  jti: number;
+  jti: string;
 }
 
 declare module 'express-serve-static-core' {

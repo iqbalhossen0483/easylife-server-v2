@@ -1,6 +1,7 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import {
+  ArrayNotEmpty,
   IsArray,
   IsNotEmpty,
   IsNumber,
@@ -48,6 +49,7 @@ export class CreateProductionDto {
 
   @ApiProperty({ type: [ComponentItemDto] })
   @IsArray({ message: 'Components must be an array' })
+  @ArrayNotEmpty({ message: 'At least one component is required' })
   @ValidateNested({ each: true })
   @Type(() => ComponentItemDto)
   components: ComponentItemDto[];

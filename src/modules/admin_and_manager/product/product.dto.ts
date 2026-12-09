@@ -1,6 +1,6 @@
 import { ProductType } from '@/entites/product.entity';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { Type } from 'class-transformer';
+import { Type, Transform } from 'class-transformer';
 import {
   IsEnum,
   IsNotEmpty,
@@ -8,6 +8,7 @@ import {
   IsOptional,
   IsString,
   Length,
+  Min,
 } from 'class-validator';
 
 export class CreateProductDto {
@@ -30,12 +31,14 @@ export class CreateProductDto {
   @IsNotEmpty({ message: 'Price is required' })
   @Type(() => Number)
   @IsNumber({ maxDecimalPlaces: 2 }, { message: 'Price must be a number' })
+  @Min(0, { message: 'Price cannot be negative' })
   price!: number;
 
   @ApiProperty({ example: 50 })
   @IsNotEmpty({ message: 'Cost is required' })
   @Type(() => Number)
   @IsNumber({ maxDecimalPlaces: 2 }, { message: 'Cost must be a number' })
+  @Min(0, { message: 'Cost cannot be negative' })
   cost!: number;
 
   @ApiPropertyOptional({ example: 1 })
@@ -51,8 +54,11 @@ export class CreateProductDto {
     { maxDecimalPlaces: 0 },
     { message: 'Initial stock must be a number' },
   )
+  @Min(0, { message: 'Initial stock cannot be negative' })
   init_stock?: number;
 
+  // Set server-side from the uploaded file only; a client-sent string is dropped.
+  @Transform(() => undefined)
   @IsOptional()
   image?: string;
 }
@@ -79,12 +85,14 @@ export class UpdateProductDto {
   @IsOptional()
   @Type(() => Number)
   @IsNumber({ maxDecimalPlaces: 2 }, { message: 'Price must be a number' })
+  @Min(0, { message: 'Price cannot be negative' })
   price?: number;
 
   @ApiPropertyOptional({ example: 50 })
   @IsOptional()
   @Type(() => Number)
   @IsNumber({ maxDecimalPlaces: 2 }, { message: 'Cost must be a number' })
+  @Min(0, { message: 'Cost cannot be negative' })
   cost?: number;
 
   @ApiPropertyOptional({ example: 2 })
@@ -93,6 +101,8 @@ export class UpdateProductDto {
   @IsNumber({ maxDecimalPlaces: 0 }, { message: 'Sort order must be a number' })
   sl?: number;
 
+  // Set server-side from the uploaded file only; a client-sent string is dropped.
+  @Transform(() => undefined)
   @IsOptional()
   image?: string;
 }

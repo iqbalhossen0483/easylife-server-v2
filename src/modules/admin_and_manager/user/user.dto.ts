@@ -1,6 +1,6 @@
 import { Designation } from '@/entites/user.entity';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { Type } from 'class-transformer';
+import { Type, Transform } from 'class-transformer';
 import {
   IsEnum,
   IsNotEmpty,
@@ -36,6 +36,8 @@ export class CreateUserDto {
   designation!: Designation;
 
   @ApiPropertyOptional({ example: 'profile.jpg' })
+  // Set server-side from the uploaded file only; a client-sent string is dropped.
+  @Transform(() => undefined)
   @IsOptional()
   profile?: string;
 }
@@ -70,6 +72,8 @@ export class UpdateUserDto {
   designation?: Designation;
 
   @ApiPropertyOptional({ example: 'profile.jpg' })
+  // Set server-side from the uploaded file only; a client-sent string is dropped.
+  @Transform(() => undefined)
   @IsOptional()
   profile?: string;
 }

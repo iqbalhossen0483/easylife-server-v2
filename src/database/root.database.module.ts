@@ -2,6 +2,8 @@ import { DbListEntity } from '@/entites/dbList.entity';
 import { Module } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
+import { CreateDbListTable1784700000000 } from './migrations/1784700000000-CreateDbListTable';
+import { RenameDbListNameToDbName1784800000000 } from './migrations/1784800000000-RenameDbListNameToDbName';
 
 const RootDB = TypeOrmModule.forRootAsync({
   inject: [ConfigService],
@@ -13,7 +15,14 @@ const RootDB = TypeOrmModule.forRootAsync({
     password: configService.get('DB_PASS'),
     database: configService.get('DB_NAME'),
     entities: [DbListEntity],
-    synchronize: true,
+    // The root DB holds the tenant registry: schema changes go through
+    // migrations only. synchronize would drop/re-add columns it can't map.
+    synchronize: false,
+    migrations: [
+      CreateDbListTable1784700000000,
+      RenameDbListNameToDbName1784800000000,
+    ],
+    migrationsRun: true,
   }),
 });
 

@@ -16,10 +16,9 @@ export const REDIS_CLIENT = 'REDIS_CLIENT';
           port: configService.get<number>('REDIS_PORT', 6379),
           password: configService.get<string>('REDIS_PASSWORD', ''),
           db: configService.get<number>('REDIS_DB', 0),
-          retryStrategy: (times) => {
-            if (times > 3) return null;
-            return Math.min(times * 200, 2000);
-          },
+          // Keep reconnecting: every authenticated request checks the token
+          // blacklist, so giving up would leave the API down until a restart.
+          retryStrategy: (times) => Math.min(times * 200, 5000),
         });
 
         redis.on('connect', () => console.log('Redis connected'));

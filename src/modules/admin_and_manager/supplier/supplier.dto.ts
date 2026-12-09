@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { Type } from 'class-transformer';
+import { Type, Transform } from 'class-transformer';
 import { IsNotEmpty, IsNumber, IsOptional, Length } from 'class-validator';
 
 export class CreateSupplierDto {
@@ -18,6 +18,8 @@ export class CreateSupplierDto {
   @Length(3, 150, { message: 'Address must be between 3 and 150 characters' })
   address?: string;
 
+  // Set server-side from the uploaded file only; a client-sent string is dropped.
+  @Transform(() => undefined)
   @IsOptional()
   profile?: string;
 }
@@ -38,6 +40,8 @@ export class UpdateSupplierDto {
   @Length(3, 150, { message: 'Address must be between 3 and 150 characters' })
   address?: string;
 
+  // Set server-side from the uploaded file only; a client-sent string is dropped.
+  @Transform(() => undefined)
   @IsOptional()
   profile?: string;
 }

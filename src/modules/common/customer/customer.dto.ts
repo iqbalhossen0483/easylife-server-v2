@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { Type } from 'class-transformer';
+import { Type, Transform } from 'class-transformer';
 import {
   IsNotEmpty,
   IsNumber,
@@ -52,6 +52,8 @@ export class CreateCustomerDto {
   @Max(100, { message: 'Commission must be at most 100' })
   commission?: number;
 
+  // Set server-side from the uploaded file only; a client-sent string is dropped.
+  @Transform(() => undefined)
   @IsOptional()
   profile?: string;
 }
@@ -94,6 +96,8 @@ export class UpdateCustomerDto {
   @Max(100, { message: 'Commission must be at most 100' })
   commission?: number;
 
+  // Set server-side from the uploaded file only; a client-sent string is dropped.
+  @Transform(() => undefined)
   @IsOptional()
   profile?: string;
 }

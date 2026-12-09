@@ -5,6 +5,7 @@ import {
   ManyToOne,
   PrimaryGeneratedColumn,
 } from 'typeorm';
+import { MONEY_COLUMN } from './columns';
 import { ProductEntity } from './product.entity';
 
 @Entity('daily_cash_report')
@@ -15,34 +16,34 @@ export class DailyCashReportEntity {
   @Column({ type: 'date' })
   date!: Date;
 
-  @Column({ type: 'int', default: 0 })
+  @Column(MONEY_COLUMN)
   opening!: number;
 
-  @Column({ type: 'int', default: 0 })
+  @Column(MONEY_COLUMN)
   closing!: number;
 
-  @Column({ type: 'int', default: 0 })
+  @Column(MONEY_COLUMN)
   total_sale!: number;
 
-  @Column({ type: 'int', default: 0 })
+  @Column(MONEY_COLUMN)
   due_sale!: number;
 
-  @Column({ type: 'int', default: 0 })
+  @Column(MONEY_COLUMN)
   collection!: number;
 
-  @Column({ type: 'int', default: 0 })
+  @Column(MONEY_COLUMN)
   expense!: number;
 
-  @Column({ type: 'int', default: 0 })
+  @Column(MONEY_COLUMN)
   purchase!: number;
 
-  @Column({ type: 'int', default: 0 })
+  @Column(MONEY_COLUMN)
   market_due!: number;
 
-  @Column({ type: 'int', default: 0 })
+  @Column(MONEY_COLUMN)
   cash_in!: number;
 
-  @Column({ type: 'int', default: 0 })
+  @Column(MONEY_COLUMN)
   payment!: number;
 }
 
@@ -57,34 +58,34 @@ export class MonthlyCashReportEntity {
   @Column({ type: 'int' })
   year!: number;
 
-  @Column({ type: 'int', default: 0 })
+  @Column(MONEY_COLUMN)
   opening!: number;
 
-  @Column({ type: 'int', default: 0 })
+  @Column(MONEY_COLUMN)
   closing!: number;
 
-  @Column({ type: 'int', default: 0 })
+  @Column(MONEY_COLUMN)
   total_sale!: number;
 
-  @Column({ type: 'int', default: 0 })
+  @Column(MONEY_COLUMN)
   due_sale!: number;
 
-  @Column({ type: 'int', default: 0 })
+  @Column(MONEY_COLUMN)
   collection!: number;
 
-  @Column({ type: 'int', default: 0 })
+  @Column(MONEY_COLUMN)
   expense!: number;
 
-  @Column({ type: 'int', default: 0 })
+  @Column(MONEY_COLUMN)
   purchase!: number;
 
-  @Column({ type: 'int', default: 0 })
+  @Column(MONEY_COLUMN)
   market_due!: number;
 
-  @Column({ type: 'int', default: 0 })
+  @Column(MONEY_COLUMN)
   cash_in!: number;
 
-  @Column({ type: 'int', default: 0 })
+  @Column(MONEY_COLUMN)
   payment!: number;
 }
 
@@ -96,34 +97,34 @@ export class YearlyCashReportEntity {
   @Column({ type: 'int' })
   year!: number;
 
-  @Column({ type: 'int', default: 0 })
+  @Column(MONEY_COLUMN)
   opening!: number;
 
-  @Column({ type: 'int', default: 0 })
+  @Column(MONEY_COLUMN)
   closing!: number;
 
-  @Column({ type: 'int', default: 0 })
+  @Column(MONEY_COLUMN)
   total_sale!: number;
 
-  @Column({ type: 'int', default: 0 })
+  @Column(MONEY_COLUMN)
   due_sale!: number;
 
-  @Column({ type: 'int', default: 0 })
+  @Column(MONEY_COLUMN)
   collection!: number;
 
-  @Column({ type: 'int', default: 0 })
+  @Column(MONEY_COLUMN)
   expense!: number;
 
-  @Column({ type: 'int', default: 0 })
+  @Column(MONEY_COLUMN)
   purchase!: number;
 
-  @Column({ type: 'int', default: 0 })
+  @Column(MONEY_COLUMN)
   market_due!: number;
 
-  @Column({ type: 'int', default: 0 })
+  @Column(MONEY_COLUMN)
   cash_in!: number;
 
-  @Column({ type: 'int', default: 0 })
+  @Column(MONEY_COLUMN)
   payment!: number;
 }
 
