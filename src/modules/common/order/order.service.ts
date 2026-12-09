@@ -1,3 +1,4 @@
+import { betweenBusinessDays } from '@/utils/business-date';
 import { TenantDatabaseService } from '@/database/tenant-datasource.manager';
 import { CustomerEntity } from '@/entites/customer.entity';
 import {
@@ -24,9 +25,7 @@ import {
   NotFoundException,
   NotImplementedException,
 } from '@nestjs/common';
-import moment from 'moment';
 import {
-  Between,
   EntityManager,
   FindOptionsWhere,
   LessThanOrEqual,
@@ -195,10 +194,11 @@ export class OrderService {
     if (shop_id) query.shop = { id: shop_id };
     if (user_id) query.delivered_by = { id: user_id };
     if (status) query.status = status;
-    if (start_date && end_date) {
-      const start = moment(start_date).startOf('day');
-      const end = moment(end_date).endOf('day');
-      query.created_at = Between(start.toDate(), end.toDate());
+    if (start_date || end_date) {
+      query.created_at = betweenBusinessDays(
+        start_date ?? end_date!,
+        end_date ?? start_date!,
+      );
     }
     if (has_due) {
       query.due = MoreThan(0);

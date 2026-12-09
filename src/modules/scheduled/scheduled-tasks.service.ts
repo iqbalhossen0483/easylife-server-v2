@@ -2,16 +2,24 @@ import { REDIS_CLIENT } from '@/configs/redis.config.module';
 import { TenantConnectionManager } from '@/database/tenant-connection.manager';
 import { DbListEntity } from '@/entites/dbList.entity';
 import { PendingCommissionEntity } from '@/entites/pending_commission.entity';
-import { DailyCashReportEntity } from '@/entites/report.entity';
 import { CommissionStatus, Target } from '@/entites/target.entity';
 import type { LoggerService } from '@nestjs/common';
 import { Inject, Injectable } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import Redis from 'ioredis';
-import moment from 'moment';
+import { ReportUpdateService } from '@/services/report-update.service';
+import { randomUUID } from 'crypto';
 import { WINSTON_MODULE_NEST_PROVIDER } from 'nest-winston';
 import { LessThan, Repository } from 'typeorm';
+
+const LOCK_KEY = 'daily_tasks_lock';
+const LOCK_TTL_SECONDS = 30 * 60;
+const RELEASE_LOCK_SCRIPT = `
+  if redis.call('get', KEYS[1]) == ARGV[1] then
+    return redis.call('del', KEYS[1])
+  end
+  return 0`;
 
 @Injectable()
 export class ScheduledTasksService {
@@ -22,14 +30,24 @@ export class ScheduledTasksService {
     @InjectRepository(DbListEntity)
     private readonly dbListRepo: Repository<DbListEntity>,
     private readonly connectionManager: TenantConnectionManager,
+    private readonly reportService: ReportUpdateService,
   ) {}
 
   // Midnight in Bangladesh. The explicit timeZone keeps it right even if the
   // server clock is ever changed from Asia/Dhaka.
   @Cron('0 0 * * *', { name: 'daily_tasks', timeZone: 'Asia/Dhaka' })
   async handleDailyTasks() {
-    const lockKey = 'daily_tasks_lock';
-    const lockAcquired = await this.redis.set(lockKey, '1', 'EX', 300, 'NX');
+    // Random token + compare-and-delete: if a run outlives the TTL and another
+    // instance takes the lock, the first run must not delete the second's lock.
+    // The TTL is generous because the run loops over every tenant.
+    const lockToken = randomUUID();
+    const lockAcquired = await this.redis.set(
+      LOCK_KEY,
+      lockToken,
+      'EX',
+      LOCK_TTL_SECONDS,
+      'NX',
+    );
 
     if (!lockAcquired) {
       this.logger.log('Daily tasks already running, skipping', 'CronJob');
@@ -60,37 +78,16 @@ export class ScheduledTasksService {
 
       this.logger.log('All daily tasks completed', 'CronJob');
     } finally {
-      await this.redis.del(lockKey);
+      await this.redis.eval(RELEASE_LOCK_SCRIPT, 1, LOCK_KEY, lockToken);
     }
   }
 
   private async createDailyCashReport(dbName: string) {
-    const repo = await this.connectionManager.getRepository(
-      dbName,
-      DailyCashReportEntity,
-    );
-
-    // Local (Asia/Dhaka) business date - toISOString() would give the UTC
-    // date, which at local midnight is still yesterday.
-    const dateStr = moment().format('YYYY-MM-DD');
-
-    const existing = await repo.findOne({
-      where: { date: new Date(dateStr) },
-    });
-    if (existing) return;
-
-    // Opening = closing of the most recent report (not just "yesterday": a
-    // day without activity has no row and would reset the opening to 0).
-    const [lastReport] = await repo.find({ order: { date: 'DESC' }, take: 1 });
-    const opening = lastReport ? Number(lastReport.closing) : 0;
-
-    const report = repo.create({
-      date: new Date(dateStr),
-      opening,
-      closing: opening,
-    });
-
-    await repo.save(report);
+    // Same code path as the report writes (business date, opening carried from
+    // the last row, insert-or-ignore), so the cron and the first sale of the
+    // day can't create two rows.
+    const dataSource = await this.connectionManager.getDataSource(dbName);
+    await this.reportService.ensureDailyCashReport(dataSource.manager);
   }
 
   private async processExpiredTargets(dbName: string) {

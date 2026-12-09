@@ -1,4 +1,5 @@
 import {
+  Index,
   Column,
   Entity,
   JoinColumn,
@@ -9,12 +10,14 @@ import { MONEY_COLUMN } from './columns';
 import { ProductEntity } from './product.entity';
 
 @Entity('daily_cash_report')
+@Index('UQ_daily_cash_report_date', ['date'], { unique: true })
 export class DailyCashReportEntity {
   @PrimaryGeneratedColumn()
   id!: number;
 
+  // pg returns 'date' columns as 'YYYY-MM-DD' strings
   @Column({ type: 'date' })
-  date!: Date;
+  date!: string;
 
   @Column(MONEY_COLUMN)
   opening!: number;
@@ -48,6 +51,7 @@ export class DailyCashReportEntity {
 }
 
 @Entity('monthly_cash_report')
+@Index('UQ_monthly_cash_report_year_month', ['year', 'month'], { unique: true })
 export class MonthlyCashReportEntity {
   @PrimaryGeneratedColumn()
   id!: number;
@@ -90,6 +94,7 @@ export class MonthlyCashReportEntity {
 }
 
 @Entity('yearly_cash_report')
+@Index('UQ_yearly_cash_report_year', ['year'], { unique: true })
 export class YearlyCashReportEntity {
   @PrimaryGeneratedColumn()
   id!: number;
@@ -129,12 +134,16 @@ export class YearlyCashReportEntity {
 }
 
 @Entity('daily_stock_report')
+@Index('UQ_daily_stock_report_date_product', ['date', 'product'], {
+  unique: true,
+})
 export class DailyStockReportEntity {
   @PrimaryGeneratedColumn()
   id!: number;
 
+  // pg returns 'date' columns as 'YYYY-MM-DD' strings
   @Column({ type: 'date' })
-  date!: Date;
+  date!: string;
 
   @ManyToOne(() => ProductEntity, { onDelete: 'RESTRICT' })
   @JoinColumn({ name: 'product_id' })
@@ -154,6 +163,13 @@ export class DailyStockReportEntity {
 }
 
 @Entity('monthly_stock_report')
+@Index(
+  'UQ_monthly_stock_report_year_month_product',
+  ['year', 'month', 'product'],
+  {
+    unique: true,
+  },
+)
 export class MonthlyStockReportEntity {
   @PrimaryGeneratedColumn()
   id!: number;
@@ -182,6 +198,9 @@ export class MonthlyStockReportEntity {
 }
 
 @Entity('yearly_stock_report')
+@Index('UQ_yearly_stock_report_year_product', ['year', 'product'], {
+  unique: true,
+})
 export class YearlyStockReportEntity {
   @PrimaryGeneratedColumn()
   id!: number;

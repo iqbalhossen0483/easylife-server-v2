@@ -1,3 +1,4 @@
+import { betweenBusinessDays } from '@/utils/business-date';
 import { TenantDatabaseService } from '@/database/tenant-datasource.manager';
 import {
   ExpenseCategoryEntity,
@@ -13,7 +14,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { Between, FindOptionsWhere, Like } from 'typeorm';
+import { FindOptionsWhere, Like } from 'typeorm';
 import {
   CreateExpenseDto,
   GetAllExpenseDto,
@@ -192,10 +193,12 @@ export class ExpenseService {
     const query: FindOptionsWhere<ExpenseEntity> = {};
     if (status) query.status = status;
     if (type_id) query.type = { id: type_id };
-    if (start_date && end_date) {
-      query.created_at = Between(
-        new Date(start_date),
-        new Date(end_date + 'T23:59:59'),
+    if (start_date || end_date) {
+      // Bangladesh calendar days; new Date('YYYY-MM-DD') is UTC midnight
+      // (06:00 local) and dropped the first 6 hours of the start day.
+      query.created_at = betweenBusinessDays(
+        start_date ?? end_date!,
+        end_date ?? start_date!,
       );
     }
 

@@ -6,6 +6,13 @@ import { RoleGaurd } from '@/guards/RoleGaurd';
 import type { JWT_Payload } from '@/types/common';
 import { Controller, Get, Query, UseGuards } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
+import {
+  CashReportQueryDto,
+  ChartQueryDto,
+  DateRangeQueryDto,
+  StockReportQueryDto,
+  UserSalesQueryDto,
+} from './report.dto';
 import { ReportService } from './report.service';
 
 @ApiTags('Dashboard & Reports')
@@ -23,8 +30,7 @@ export class ReportController {
   @Role(Designation.ADMIN)
   @Get('/cash-report')
   async getCashReport(
-    @Query('method') method: 'date' | 'month' | 'year' = 'date',
-    @Query('value') value?: string,
+    @Query() { method, value }: CashReportQueryDto,
     @CurrentUser() user?: JWT_Payload,
   ) {
     return this.reportService.getCashReport(method, value, user?.designation);
@@ -39,22 +45,19 @@ export class ReportController {
   @Role(Designation.ADMIN)
   @Get('/chart')
   async getChartData(
-    @Query('days') days?: string,
+    @Query() { days }: ChartQueryDto,
     @CurrentUser() user?: JWT_Payload,
   ) {
+    // Admin sees at most 60 days of history; super_admin is unrestricted.
     const maxDays = user?.designation === Designation.ADMIN ? 60 : undefined;
-    const requestedDays = days ? Number(days) : 30;
     return this.reportService.getChartData(
-      maxDays ? Math.min(requestedDays, maxDays) : requestedDays,
+      maxDays ? Math.min(days, maxDays) : days,
     );
   }
 
   @Role(Designation.ADMIN)
   @Get('/piechart')
-  async getPieChartData(
-    @Query('start_date') start_date?: string,
-    @Query('end_date') end_date?: string,
-  ) {
+  async getPieChartData(@Query() { start_date, end_date }: DateRangeQueryDto) {
     return this.reportService.getPieChartData(start_date, end_date);
   }
 
@@ -67,21 +70,15 @@ export class ReportController {
   // Stock reports — super_admin + store_manager
   @Role(Designation.STORE_MANAGER)
   @Get('/stock-report')
-  async getStockReport(
-    @Query('date') date?: string,
-    @Query('product_id') product_id?: number,
-  ) {
+  async getStockReport(@Query() { date, product_id }: StockReportQueryDto) {
     return this.reportService.getStockReport(date, product_id);
   }
 
   // User sales activity — super_admin, admin, store_manager
   @Role(Designation.ADMIN, Designation.STORE_MANAGER)
   @Get('/user-sales')
-  async getUserSales(
-    @Query('user_id') user_id: string,
-    @Query('date') date?: string,
-  ) {
-    return this.reportService.getUserSalesActivity(Number(user_id), date);
+  async getUserSales(@Query() { user_id, date }: UserSalesQueryDto) {
+    return this.reportService.getUserSalesActivity(user_id, date);
   }
 
   @Role(Designation.ADMIN)

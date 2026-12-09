@@ -11,18 +11,25 @@ import {
 } from '@/entites/report.entity';
 import { TransactionEntity } from '@/entites/transaction.entity';
 import { Designation, UserEntity } from '@/entites/user.entity';
-import { Injectable } from '@nestjs/common';
-import moment from 'moment';
-import { Between, FindOptionsWhere } from 'typeorm';
+import {
+  betweenBusinessDays,
+  businessDay,
+  isDateStr,
+  shiftDateStr,
+} from '@/utils/business-date';
+import { BadRequestException, Injectable } from '@nestjs/common';
+import { FindOptionsWhere } from 'typeorm';
+import { CashReportMethod } from './report.dto';
+
+/** Admins may look back this far in daily cash reports. */
+const ADMIN_DAILY_HISTORY_MONTHS = 2;
 
 @Injectable()
 export class ReportService {
   constructor(private readonly tenantDbService: TenantDatabaseService) {}
 
   async getDashboard() {
-    const today = new Date();
-    const startOfDay = moment(today).startOf('day').toDate();
-    const endOfDay = moment(today).endOf('day').toDate();
+    const today = businessDay().dateStr;
 
     const [orderRepo, customerRepo, userRepo, productRepo] = await Promise.all([
       this.tenantDbService.getRepository(OrderEntity),
@@ -33,7 +40,7 @@ export class ReportService {
 
     const todayOrders = await orderRepo.find({
       where: {
-        delivered_at: Between(startOfDay, endOfDay),
+        delivered_at: betweenBusinessDays(today, today),
         status: OrderStatus.DELIVERED,
       },
     });
@@ -95,35 +102,41 @@ export class ReportService {
   }
 
   async getCashReport(
-    method: 'date' | 'month' | 'year',
+    method: CashReportMethod,
     value?: string,
     designation?: Designation,
   ) {
-    // Admin can get all data but rest are restricted to last 2 months for daily
-    if (designation !== Designation.ADMIN && method === 'date') {
-      const twoMonthsAgo = new Date();
-      twoMonthsAgo.setMonth(twoMonthsAgo.getMonth() - 2);
-      const requestedDate = new Date(
-        value ?? new Date().toISOString().split('T')[0],
-      );
-      if (requestedDate < twoMonthsAgo) {
-        return {
-          success: false,
-          message: 'You cannot view reports older than 2 months',
-          data: null,
-        };
-      }
-    }
+    const today = businessDay();
 
     if (method === 'date') {
+      const date = value ?? today.dateStr;
+      if (!isDateStr(date)) {
+        throw new BadRequestException('Date must be in YYYY-MM-DD format');
+      }
+      // super_admin sees all history; admin only the last 2 months of daily
+      // reports (same split as the chart endpoint). This was inverted before:
+      // only super_admin was restricted.
+      if (designation !== Designation.SUPER_ADMIN) {
+        const [y, m, d] = today.dateStr.split('-').map(Number);
+        const earliest = new Date(
+          Date.UTC(y, m - 1 - ADMIN_DAILY_HISTORY_MONTHS, d),
+        )
+          .toISOString()
+          .slice(0, 10);
+        if (date < earliest) {
+          throw new BadRequestException(
+            'You cannot view reports older than 2 months',
+          );
+        }
+      }
+
       const repo = await this.tenantDbService.getRepository(
         DailyCashReportEntity,
       );
-      const date = value ?? new Date().toISOString().split('T')[0];
-      const report = await repo.findOne({ where: { date: new Date(date) } });
+      const report = await repo.findOne({ where: { date } });
       const dailyReportTemplate = repo.create({
         id: 0,
-        date: new Date(date),
+        date,
         opening: 0,
         total_sale: 0,
         due_sale: 0,
@@ -147,10 +160,12 @@ export class ReportService {
       const repo = await this.tenantDbService.getRepository(
         MonthlyCashReportEntity,
       );
-      const now = new Date();
+      if (value && !/^\d{4}-(0[1-9]|1[0-2])$/.test(value)) {
+        throw new BadRequestException('Month must be in YYYY-MM format');
+      }
       const [y, m] = value
         ? value.split('-').map(Number)
-        : [now.getFullYear(), now.getMonth() + 1];
+        : [today.year, today.month];
       const report = await repo.findOne({ where: { year: y, month: m } });
       const monthlyReportTemplate = repo.create({
         id: 0,
@@ -177,7 +192,10 @@ export class ReportService {
     const repo = await this.tenantDbService.getRepository(
       YearlyCashReportEntity,
     );
-    const year = value ? Number(value) : new Date().getFullYear();
+    if (value && !/^\d{4}$/.test(value)) {
+      throw new BadRequestException('Year must be in YYYY format');
+    }
+    const year = value ? Number(value) : today.year;
     const report = await repo.findOne({ where: { year } });
     const yearlyReportTemplate = repo.create({
       id: 0,
@@ -221,19 +239,18 @@ export class ReportService {
 
   async getChartData(days: number = 30) {
     const orderRepo = await this.tenantDbService.getRepository(OrderEntity);
-    const startDate = new Date();
-    startDate.setDate(startDate.getDate() - days);
+    const today = businessDay().dateStr;
+    const from = shiftDateStr(today, -(days - 1)); // `days` days incl. today
 
+    // Sales count on the day they were delivered (as in the cash report and
+    // the dashboard), not the day the order was created.
     const chart_data = await orderRepo
       .createQueryBuilder('order')
-      .select("TO_CHAR(order.created_at, 'YYYY-MM-DD')", 'date')
+      .select("TO_CHAR(order.delivered_at, 'YYYY-MM-DD')", 'date')
       .addSelect('SUM(order.total_sale)', 'total_sale')
-      .where('order.created_at BETWEEN :start AND :end', {
-        start: startDate,
-        end: new Date(),
-      })
+      .where({ delivered_at: betweenBusinessDays(from, today) })
       .andWhere('order.status = :status', { status: OrderStatus.DELIVERED })
-      .groupBy("TO_CHAR(order.created_at, 'YYYY-MM-DD')")
+      .groupBy("TO_CHAR(order.delivered_at, 'YYYY-MM-DD')")
       .orderBy('date', 'ASC')
       .getRawMany();
 
@@ -257,10 +274,12 @@ export class ReportService {
       .addSelect('SUM(expense.amount)', 'total')
       .where('expense.status = :status', { status: ExpenseStatus.APPROVED });
 
-    if (start_date && end_date) {
-      qb.andWhere('expense.created_at BETWEEN :start AND :end', {
-        start: new Date(start_date),
-        end: new Date(end_date + 'T23:59:59'),
+    if (start_date || end_date) {
+      qb.andWhere({
+        created_at: betweenBusinessDays(
+          start_date ?? end_date!,
+          end_date ?? start_date!,
+        ),
       });
     }
 
@@ -301,13 +320,19 @@ export class ReportService {
     const repo = await this.tenantDbService.getRepository(
       DailyStockReportEntity,
     );
-    const targetDate = date ?? new Date().toISOString().split('T')[0];
-
-    const where: FindOptionsWhere<DailyStockReportEntity> = {};
-    if (targetDate) where.date = new Date(targetDate);
+    const where: FindOptionsWhere<DailyStockReportEntity> = {
+      date: date ?? businessDay().dateStr,
+    };
     if (productId) where.product = { id: productId };
 
-    const reports = await repo.find({ where });
+    // Without the product relation the client got rows with no way to tell
+    // which product each one is.
+    const reports = await repo.find({
+      where,
+      relations: { product: true },
+      select: { product: { id: true, name: true } },
+      order: { id: 'ASC' },
+    });
 
     return {
       success: true,
@@ -317,9 +342,7 @@ export class ReportService {
   }
 
   async getUserSalesActivity(userId: number, date?: string) {
-    const targetDate = date ?? new Date().toISOString().split('T')[0];
-    const startOfDay = new Date(targetDate);
-    const endOfDay = new Date(targetDate + 'T23:59:59');
+    const targetDate = date ?? businessDay().dateStr;
 
     const orderRepo = await this.tenantDbService.getRepository(OrderEntity);
 
@@ -327,7 +350,7 @@ export class ReportService {
       where: {
         delivered_by: { id: userId },
         status: OrderStatus.DELIVERED,
-        created_at: Between(startOfDay, endOfDay),
+        delivered_at: betweenBusinessDays(targetDate, targetDate),
       },
       relations: { products: true, shop: true },
       select: {

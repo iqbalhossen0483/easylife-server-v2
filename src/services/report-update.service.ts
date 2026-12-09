@@ -6,11 +6,18 @@ import {
   YearlyCashReportEntity,
   YearlyStockReportEntity,
 } from '@/entites/report.entity';
+import { businessDay } from '@/utils/business-date';
 import { Injectable } from '@nestjs/common';
-import moment from 'moment';
-import { EntityManager } from 'typeorm';
+import {
+  EntityManager,
+  EntityTarget,
+  FindOptionsOrder,
+  FindOptionsWhere,
+  Repository,
+} from 'typeorm';
+import { QueryDeepPartialEntity } from 'typeorm/query-builder/QueryPartialEntity';
 
-type CashField =
+export type CashField =
   | 'total_sale'
   | 'due_sale'
   | 'collection'
@@ -20,125 +27,79 @@ type CashField =
   | 'payment';
 
 /**
+ * closing = opening + total_sale - due_sale + collection - payment - expense
+ *           + cash_in
+ * so each movement changes closing by +amount, -amount or not at all.
+ */
+const CLOSING_SIGN: Record<CashField, number> = {
+  total_sale: 1,
+  due_sale: -1,
+  collection: 1,
+  payment: -1,
+  expense: -1,
+  cash_in: 1,
+  purchase: 0,
+};
+
+type CashRow = { id: number; closing: number };
+type StockRow = { id: number; remaining_stock: number };
+
+/**
  * Report writes must always run inside the caller's transaction, so the caller
  * passes its EntityManager (qr.manager). There is deliberately no fallback that
  * opens a connection of its own: an unreleased QueryRunner leaks a pooled
  * connection per call.
+ *
+ * Concurrency: each period row is unique (see UniqueReportKeys migration) and
+ * created with INSERT ... ON CONFLICT DO NOTHING, so concurrent writers share
+ * one row. Movements and closing are applied in a single UPDATE
+ * (`col = col + :x`), so concurrent updates serialize on the row lock instead
+ * of overwriting each other.
  */
 @Injectable()
 export class ReportUpdateService {
   async updateCashReport(field: CashField, amount: number, mgr: EntityManager) {
-    const now = new Date();
-    // Local (Asia/Dhaka) date, consistent with month/year below.
-    // toISOString() gave the UTC date, so 00:00-06:00 sales landed on the
-    // previous day's row but the current month's row.
-    const dateStr = moment(now).format('YYYY-MM-DD');
-    const month = now.getMonth() + 1;
-    const year = now.getFullYear();
+    amount = Number(amount);
+    if (!amount) return;
+    const { dateStr, month, year } = businessDay();
+    const delta = amount * CLOSING_SIGN[field];
 
-    // --- Daily ---
-    const dailyRepo = mgr.getRepository(DailyCashReportEntity);
-    let daily = await dailyRepo.findOne({
-      where: { date: new Date(dateStr) },
-    });
-
-    if (!daily) {
-      // Fetch last row to get closing as opening
-      const dailyReport = await dailyRepo.find({
-        order: { date: 'DESC' },
-        take: 1,
-      });
-      const lastDaily = dailyReport[0];
-      const opening = lastDaily ? Number(lastDaily.closing) : 0;
-
-      daily = dailyRepo.create({
-        date: new Date(dateStr),
-        opening,
-        closing: opening,
-      });
-      await dailyRepo.save(daily);
-    }
-
-    // Increment the field
-    await dailyRepo.increment({ id: daily.id }, field, amount);
-
-    // Recalculate closing
-    const updatedDaily = await dailyRepo.findOne({ where: { id: daily.id } });
-    if (updatedDaily) {
-      updatedDaily.closing = this.calculateClosing(updatedDaily);
-      await dailyRepo.save(updatedDaily);
-    }
-
-    // --- Monthly ---
-    const monthlyRepo = mgr.getRepository(MonthlyCashReportEntity);
-    let monthly = await monthlyRepo.findOne({ where: { month, year } });
-
-    if (!monthly) {
-      const monthlyReport = await monthlyRepo.find({
-        order: { year: 'DESC', month: 'DESC' },
-        take: 1,
-      });
-      const lastMonthly = monthlyReport[0];
-      const opening = lastMonthly ? Number(lastMonthly.closing) : 0;
-
-      monthly = monthlyRepo.create({ month, year, opening, closing: opening });
-      await monthlyRepo.save(monthly);
-    }
-
-    await monthlyRepo.increment({ id: monthly.id }, field, amount);
-
-    const updatedMonthly = await monthlyRepo.findOne({
-      where: { id: monthly.id },
-    });
-    if (updatedMonthly) {
-      updatedMonthly.closing = this.calculateClosing(updatedMonthly);
-      await monthlyRepo.save(updatedMonthly);
-    }
-
-    // --- Yearly ---
-    const yearlyRepo = mgr.getRepository(YearlyCashReportEntity);
-    let yearly = await yearlyRepo.findOne({ where: { year } });
-
-    if (!yearly) {
-      const yearlyReport = await yearlyRepo.find({
-        order: { year: 'DESC' },
-        take: 1,
-      });
-      const lastYearly = yearlyReport[0];
-      const opening = lastYearly ? Number(lastYearly.closing) : 0;
-
-      yearly = yearlyRepo.create({ year, opening, closing: opening });
-      await yearlyRepo.save(yearly);
-    }
-
-    await yearlyRepo.increment({ id: yearly.id }, field, amount);
-
-    const updatedYearly = await yearlyRepo.findOne({
-      where: { id: yearly.id },
-    });
-    if (updatedYearly) {
-      updatedYearly.closing = this.calculateClosing(updatedYearly);
-      await yearlyRepo.save(updatedYearly);
-    }
+    await this.bumpCash(
+      mgr,
+      DailyCashReportEntity,
+      { date: dateStr },
+      { date: 'DESC' },
+      field,
+      amount,
+      delta,
+    );
+    await this.bumpCash(
+      mgr,
+      MonthlyCashReportEntity,
+      { year, month },
+      { year: 'DESC', month: 'DESC' },
+      field,
+      amount,
+      delta,
+    );
+    await this.bumpCash(
+      mgr,
+      YearlyCashReportEntity,
+      { year },
+      { year: 'DESC' },
+      field,
+      amount,
+      delta,
+    );
   }
 
-  /**
-   * closing = opening + total_sale - due_sale + collection - expense - payment + cash_in
-   */
-  private calculateClosing(
-    report:
-      | DailyCashReportEntity
-      | MonthlyCashReportEntity
-      | YearlyCashReportEntity,
-  ): number {
-    return (
-      Number(report.opening) +
-      Number(report.total_sale) -
-      Number(report.due_sale) +
-      Number(report.collection) -
-      Number(report.payment) -
-      Number(report.expense) +
-      Number('cash_in' in report ? report.cash_in : 0)
+  /** Make sure today's daily cash row exists (used by the midnight cron). */
+  async ensureDailyCashReport(mgr: EntityManager): Promise<void> {
+    const repo = mgr.getRepository(DailyCashReportEntity);
+    await this.ensureCashRow(
+      repo,
+      { date: businessDay().dateStr },
+      { date: 'DESC' },
     );
   }
 
@@ -149,104 +110,145 @@ export class ReportUpdateService {
     remainingStock: number,
     mgr: EntityManager,
   ) {
-    soldQty = Number(soldQty);
-    purchasedQty = Number(purchasedQty);
-    remainingStock = Number(remainingStock);
+    const sold = Number(soldQty);
+    const purchased = Number(purchasedQty);
+    const remaining = Number(remainingStock);
+    const { dateStr, month, year } = businessDay();
+    const product = { id: productId };
 
-    const today = new Date();
-    const month = today.getMonth() + 1;
-    const year = today.getFullYear();
+    await this.bumpStock(
+      mgr.getRepository(DailyStockReportEntity),
+      { date: dateStr, product },
+      { date: 'DESC' },
+      sold,
+      purchased,
+      remaining,
+    );
+    await this.bumpStock(
+      mgr.getRepository(MonthlyStockReportEntity),
+      { year, month, product },
+      { year: 'DESC', month: 'DESC' },
+      sold,
+      purchased,
+      remaining,
+    );
+    await this.bumpStock(
+      mgr.getRepository(YearlyStockReportEntity),
+      { year, product },
+      { year: 'DESC' },
+      sold,
+      purchased,
+      remaining,
+    );
+  }
 
-    // --- Daily ---
-    const dailyRepo = mgr.getRepository(DailyStockReportEntity);
-    let daily = await dailyRepo.findOne({
-      where: { date: today, product: { id: productId } },
-    });
+  // ---------------------------------------------------------------- helpers
 
-    if (!daily) {
-      // Fetch last row for this product to get previous stock
-      const lastDaily = await dailyRepo.findOne({
-        where: { product: { id: productId } },
-        order: { date: 'DESC' },
+  private async bumpCash<T extends CashRow>(
+    mgr: EntityManager,
+    entity: EntityTarget<T>,
+    key: FindOptionsWhere<T>,
+    order: FindOptionsOrder<T>,
+    field: CashField,
+    amount: number,
+    delta: number,
+  ) {
+    const repo = mgr.getRepository(entity);
+    const id = await this.ensureCashRow(repo, key, order);
+    await repo
+      .createQueryBuilder()
+      .update()
+      .set({
+        [field]: () => `"${field}" + :amount`,
+        closing: () => `"closing" + :delta`,
+      } as QueryDeepPartialEntity<T>)
+      .where('id = :id', { id })
+      .setParameters({ amount, delta })
+      .execute();
+  }
+
+  /** Returns the id of the period row, creating it if needed. */
+  private async ensureCashRow<T extends CashRow>(
+    repo: Repository<T>,
+    key: FindOptionsWhere<T>,
+    order: FindOptionsOrder<T>,
+  ): Promise<number> {
+    const existing = await repo.findOne({ where: key });
+    if (existing) return existing.id;
+
+    // Opening = closing of the most recent period that has a row (a period
+    // without activity has none, and must not reset the balance to 0).
+    const [last] = await repo.find({ order, take: 1 });
+    const opening = last ? Number(last.closing) : 0;
+
+    await repo
+      .createQueryBuilder()
+      .insert()
+      .values({
+        ...key,
+        opening,
+        closing: opening,
+      } as QueryDeepPartialEntity<T>)
+      .orIgnore() // a concurrent writer created it first: use theirs
+      .execute();
+
+    const row = await repo.findOne({ where: key });
+    if (!row)
+      throw new Error(
+        `Could not create report row in ${repo.metadata.tableName}`,
+      );
+    return row.id;
+  }
+
+  private async bumpStock<T extends StockRow>(
+    repo: Repository<T>,
+    key: FindOptionsWhere<T>,
+    order: FindOptionsOrder<T>,
+    sold: number,
+    purchased: number,
+    remaining: number,
+  ) {
+    let row = await repo.findOne({ where: key });
+    if (!row) {
+      const productKey = { product: (key as { product: unknown }).product };
+      const last = await repo.findOne({
+        where: productKey as FindOptionsWhere<T>,
+        order,
       });
-      const previousStock = lastDaily
-        ? lastDaily.remaining_stock
-        : remainingStock + soldQty - purchasedQty;
+      const previous = last
+        ? Number(last.remaining_stock)
+        : remaining + sold - purchased;
 
-      daily = dailyRepo.create({
-        date: today,
-        product: { id: productId },
-        previous_stock: previousStock,
-        total_sold: 0,
-        purchased: 0,
-        remaining_stock: remainingStock,
-      });
+      await repo
+        .createQueryBuilder()
+        .insert()
+        .values({
+          ...key,
+          previous_stock: previous,
+          total_sold: 0,
+          purchased: 0,
+          remaining_stock: remaining,
+        } as QueryDeepPartialEntity<T>)
+        .orIgnore()
+        .execute();
+      row = await repo.findOne({ where: key });
+      if (!row) {
+        throw new Error(
+          `Could not create report row in ${repo.metadata.tableName}`,
+        );
+      }
     }
 
-    daily.total_sold = Number(daily.total_sold) + soldQty;
-    daily.purchased = Number(daily.purchased) + purchasedQty;
-    daily.remaining_stock = remainingStock;
-    await dailyRepo.save(daily);
-
-    // --- Monthly ---
-    const monthlyRepo = mgr.getRepository(MonthlyStockReportEntity);
-    let monthly = await monthlyRepo.findOne({
-      where: { month, year, product: { id: productId } },
-    });
-
-    if (!monthly) {
-      const lastMonthly = await monthlyRepo.findOne({
-        where: { product: { id: productId } },
-        order: { year: 'DESC', month: 'DESC' },
-      });
-      const previousStock = lastMonthly
-        ? lastMonthly.remaining_stock
-        : remainingStock + soldQty - purchasedQty;
-
-      monthly = monthlyRepo.create({
-        month,
-        year,
-        product: { id: productId },
-        previous_stock: previousStock,
-        total_sold: 0,
-        purchased: 0,
-        remaining_stock: remainingStock,
-      });
-    }
-
-    monthly.total_sold = Number(monthly.total_sold) + soldQty;
-    monthly.purchased = Number(monthly.purchased) + purchasedQty;
-    monthly.remaining_stock = remainingStock;
-    await monthlyRepo.save(monthly);
-
-    // --- Yearly ---
-    const yearlyRepo = mgr.getRepository(YearlyStockReportEntity);
-    let yearly = await yearlyRepo.findOne({
-      where: { year, product: { id: productId } },
-    });
-
-    if (!yearly) {
-      const lastYearly = await yearlyRepo.findOne({
-        where: { product: { id: productId } },
-        order: { year: 'DESC' },
-      });
-      const previousStock = lastYearly
-        ? lastYearly.remaining_stock
-        : remainingStock + soldQty - purchasedQty;
-
-      yearly = yearlyRepo.create({
-        year,
-        product: { id: productId },
-        previous_stock: previousStock,
-        total_sold: 0,
-        purchased: 0,
-        remaining_stock: remainingStock,
-      });
-    }
-
-    yearly.total_sold = Number(yearly.total_sold) + soldQty;
-    yearly.purchased = Number(yearly.purchased) + purchasedQty;
-    yearly.remaining_stock = remainingStock;
-    await yearlyRepo.save(yearly);
+    await repo
+      .createQueryBuilder()
+      .update()
+      .set({
+        total_sold: () => `"total_sold" + :sold`,
+        purchased: () => `"purchased" + :purchased`,
+        remaining_stock: remaining,
+      } as unknown as QueryDeepPartialEntity<T>)
+      .where('id = :id', { id: row.id })
+      .setParameters({ sold, purchased })
+      .execute();
   }
 }
