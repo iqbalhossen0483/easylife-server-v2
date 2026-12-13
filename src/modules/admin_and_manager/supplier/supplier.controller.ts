@@ -29,7 +29,7 @@ import { SupplierService } from './supplier.service';
 
 @ApiTags('Supplier')
 @UseGuards(AuthGaurd, RoleGaurd)
-@Role(Designation.SUPER_ADMIN)
+@Role(Designation.ADMIN)
 @Controller('supplier')
 export class SupplierController {
   constructor(private readonly supplierService: SupplierService) {}

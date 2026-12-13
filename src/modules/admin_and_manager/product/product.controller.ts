@@ -29,11 +29,11 @@ import { ProductService } from './product.service';
 
 @ApiTags('Product')
 @UseGuards(AuthGaurd, RoleGaurd)
+@Role(Designation.STORE_MANAGER, Designation.ADMIN)
 @Controller('product')
 export class ProductController {
   constructor(private readonly productService: ProductService) {}
 
-  @Role(Designation.STORE_MANAGER)
   @Post('/create')
   @UseInterceptors(FileInterceptor('image', multerConfig))
   @ApiConsumes('multipart/form-data')
@@ -52,19 +52,16 @@ export class ProductController {
     }
   }
 
-  @Role(Designation.STORE_MANAGER)
   @Get('/all')
   async getAll(@Query() payload: GetAllProductDto) {
     return this.productService.getAllProducts(payload);
   }
 
-  @Role(Designation.SUPER_ADMIN)
   @Get('/single/:id')
   async getSingle(@Param('id', ParseIntPipe) id: number) {
     return this.productService.getSingleProduct(id);
   }
 
-  @Role(Designation.SUPER_ADMIN)
   @Put('/update/:id')
   @UseInterceptors(FileInterceptor('image', multerConfig))
   @ApiConsumes('multipart/form-data')
@@ -84,19 +81,16 @@ export class ProductController {
     }
   }
 
-  @Role(Designation.SUPER_ADMIN)
   @Delete('/delete/:id')
   async delete(@Param('id', ParseIntPipe) id: number) {
     return this.productService.deleteProduct(id);
   }
 
-  @Role(Designation.SUPER_ADMIN)
   @Put('/restore/:id')
   async restore(@Param('id', ParseIntPipe) id: number) {
     return this.productService.restoreProduct(id);
   }
 
-  @Role(Designation.SUPER_ADMIN)
   @Get('/trash')
   async getTrash() {
     return this.productService.getTrashProducts();

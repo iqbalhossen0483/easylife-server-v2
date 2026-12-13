@@ -11,7 +11,7 @@ import { ProductionService } from './production.service';
 
 @ApiTags('Production')
 @UseGuards(AuthGaurd, RoleGaurd)
-@Role(Designation.STORE_MANAGER)
+@Role(Designation.STORE_MANAGER, Designation.ADMIN)
 @Controller('production')
 export class ProductionController {
   constructor(private readonly productionService: ProductionService) {}

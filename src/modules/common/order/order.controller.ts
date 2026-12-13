@@ -94,7 +94,7 @@ export class OrderController {
     return this.orderService.deleteOrder(id);
   }
 
-  @Role(Designation.SUPER_ADMIN)
+  @Role(Designation.ADMIN)
   @Put('/approve-pending/:id')
   async approvePending(@Param('id', ParseIntPipe) id: number) {
     return this.orderService.approvePendingOrder(id);

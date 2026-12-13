@@ -24,7 +24,7 @@ import {
 import { ExpenseCategoryService } from './expense.category.service';
 
 @UseGuards(AuthGaurd, RoleGaurd)
-@Role(Designation.SUPER_ADMIN)
+@Role(Designation.ADMIN)
 @Controller('admin/expense_category')
 export class ExpenseCategoryController {
   constructor(private readonly expenseService: ExpenseCategoryService) {}

@@ -44,15 +44,8 @@ export class ReportController {
 
   @Role(Designation.ADMIN)
   @Get('/chart')
-  async getChartData(
-    @Query() { days }: ChartQueryDto,
-    @CurrentUser() user?: JWT_Payload,
-  ) {
-    // Admin sees at most 60 days of history; super_admin is unrestricted.
-    const maxDays = user?.designation === Designation.ADMIN ? 60 : undefined;
-    return this.reportService.getChartData(
-      maxDays ? Math.min(days, maxDays) : days,
-    );
+  async getChartData(@Query() { days }: ChartQueryDto) {
+    return this.reportService.getChartData(days);
   }
 
   @Role(Designation.ADMIN)
@@ -67,14 +60,12 @@ export class ReportController {
     return this.reportService.getProductChartData();
   }
 
-  // Stock reports — super_admin + store_manager
-  @Role(Designation.STORE_MANAGER)
+  @Role(Designation.STORE_MANAGER, Designation.ADMIN)
   @Get('/stock-report')
   async getStockReport(@Query() { date, product_id }: StockReportQueryDto) {
     return this.reportService.getStockReport(date, product_id);
   }
 
-  // User sales activity — super_admin, admin, store_manager
   @Role(Designation.ADMIN, Designation.STORE_MANAGER)
   @Get('/user-sales')
   async getUserSales(@Query() { user_id, date }: UserSalesQueryDto) {
