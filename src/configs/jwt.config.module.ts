@@ -9,7 +9,9 @@ import { JwtModule } from '@nestjs/jwt';
       inject: [ConfigService],
       useFactory: (configService: ConfigService) => ({
         secret: configService.get('JWT_SECRET'),
-        signOptions: { expiresIn: configService.get('JWT_EXPIRATION') },
+        signOptions: {
+          expiresIn: configService.get('JWT_EXPIRATION') ?? '1h',
+        },
       }),
     }),
   ],

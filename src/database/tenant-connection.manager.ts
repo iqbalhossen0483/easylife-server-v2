@@ -36,6 +36,7 @@ import { UserEntity } from '@/entites/user.entity';
 import { MoneyColumnsToDecimal1785000000000 } from './tenant-migrations/1785000000000-MoneyColumnsToDecimal';
 import { FixPurchaseTimestamps1785000000100 } from './tenant-migrations/1785000000100-FixPurchaseTimestamps';
 import { UniqueReportKeys1785000000200 } from './tenant-migrations/1785000000200-UniqueReportKeys';
+import { AddUserRefreshToken1785000000300 } from './tenant-migrations/1785000000300-AddUserRefreshToken';
 import { Injectable, OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
@@ -80,6 +81,7 @@ export const TENANT_MIGRATIONS = [
   MoneyColumnsToDecimal1785000000000,
   FixPurchaseTimestamps1785000000100,
   UniqueReportKeys1785000000200,
+  AddUserRefreshToken1785000000300,
 ];
 
 @Injectable()

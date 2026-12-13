@@ -10,6 +10,12 @@ export interface JWT_Payload extends JwtPayload {
   jti: string;
 }
 
+export interface JWT_RefreshPayload extends JwtPayload {
+  tenantId: number;
+  sub: number;
+  jti: string;
+}
+
 declare module 'express-serve-static-core' {
   namespace Express {
     interface Request {

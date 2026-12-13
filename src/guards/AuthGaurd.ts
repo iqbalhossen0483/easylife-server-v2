@@ -12,7 +12,6 @@ import { JwtService } from '@nestjs/jwt';
 import { Request } from 'express';
 import Redis from 'ioredis';
 
-/** Redis key under which a logged-out token's jti is stored until it expires. */
 export const blacklistKey = (tenantId: number, jti: string | number) =>
   `blacklist:${tenantId}:${jti}`;
 
@@ -26,7 +25,10 @@ export class AuthGaurd implements CanActivate {
   private extractToken(request: Request): string | undefined {
     const [scheme, value] = (request.headers.authorization ?? '').split(' ');
     if (scheme?.toLowerCase() === 'bearer' && value) return value;
-    return request.cookies?.token as string | undefined;
+    // `token` is the pre-refresh-token cookie name, kept during transition.
+    return (request.cookies?.accessToken ?? request.cookies?.token) as
+      | string
+      | undefined;
   }
 
   async canActivate(context: ExecutionContext): Promise<boolean> {

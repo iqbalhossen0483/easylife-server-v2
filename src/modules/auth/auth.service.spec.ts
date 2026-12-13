@@ -132,11 +132,50 @@ describe('token revocation', () => {
       return Promise.resolve('OK');
     }),
   };
-  const res = { clearCookie: jest.fn() } as unknown as Response;
+  const res = {
+    clearCookie: jest.fn(),
+    cookie: jest.fn(),
+  } as unknown as Response;
+  const config = {
+    get: (key: string) => ({ JWT_REFRESH_SECRET: 'refresh-secret' })[key],
+  } as unknown as ConfigService;
+
+  // In-memory users table holding the refresh-token hash.
+  const users = new Map<number, { id: number; refresh_token: string | null }>();
+  const userRepo = {
+    update: jest.fn((id: number, data: { refresh_token: string | null }) => {
+      const u = users.get(id) ?? { id, refresh_token: null };
+      users.set(id, { ...u, ...data });
+      return Promise.resolve();
+    }),
+    createQueryBuilder: () => {
+      let id = 0;
+      const qb = {
+        addSelect: () => qb,
+        where: (_: string, p: { id: number }) => {
+          id = p.id;
+          return qb;
+        },
+        getOne: () =>
+          Promise.resolve(
+            users.has(id)
+              ? { phone: 'p', designation: 'admin', ...users.get(id) }
+              : null,
+          ),
+      };
+      return qb;
+    },
+  };
+  let headerTenant = 7;
+  const tenantDb = {
+    getRepository: () => Promise.resolve(userRepo),
+    getTenantId: () => headerTenant,
+  } as unknown as TenantDatabaseService;
+
   const authService = new AuthService(
     jwt,
-    {} as TenantDatabaseService,
-    {} as ConfigService,
+    tenantDb,
+    config,
     redis as unknown as RedisService,
   );
   const guard = new AuthGaurd(jwt, redis as unknown as Redis);
@@ -162,6 +201,9 @@ describe('token revocation', () => {
 
   beforeEach(() => {
     store.clear();
+    users.clear();
+    users.set(1, { id: 1, refresh_token: null });
+    headerTenant = 7;
     jest.clearAllMocks();
   });
 
@@ -197,9 +239,81 @@ describe('token revocation', () => {
 
   it('issues a unique random jti per login', () => {
     const user = { id: 1, phone: 'p', designation: 'admin' } as never;
-    const a = jwt.decode<{ jti: string }>(authService.generateToken(user, 1));
-    const b = jwt.decode<{ jti: string }>(authService.generateToken(user, 1));
+    const a = jwt.decode<{ jti: string }>(
+      authService.generateAccessToken(user, 1),
+    );
+    const b = jwt.decode<{ jti: string }>(
+      authService.generateAccessToken(user, 1),
+    );
     expect(a.jti).not.toEqual(b.jti);
     expect(typeof a.jti).toBe('string');
+  });
+
+  describe('refresh tokens', () => {
+    const user = { id: 1, phone: 'p', designation: 'admin' } as never;
+
+    const loginPair = async () => {
+      const refreshToken = authService.generateRefreshToken(user, 7);
+      await userRepo.update(1, {
+        refresh_token: authService.hashToken(refreshToken),
+      });
+      return refreshToken;
+    };
+
+    it('rejects a refresh token on guarded routes', async () => {
+      const refreshToken = authService.generateRefreshToken(user, 7);
+      await expect(
+        guard.canActivate(contextFor(`Bearer ${refreshToken}`).ctx),
+      ).rejects.toThrow(UnauthorizedException);
+    });
+
+    it('rejects an access token on refresh', async () => {
+      await expect(authService.refresh(issue(7, 'a'), res)).rejects.toThrow(
+        UnauthorizedException,
+      );
+    });
+
+    it('rejects a missing token', async () => {
+      await expect(authService.refresh(undefined, res)).rejects.toThrow(
+        UnauthorizedException,
+      );
+    });
+
+    it('rotates the pair and stores the new hash', async () => {
+      const old = await loginPair();
+      const result = await authService.refresh(old, res);
+
+      expect(result.data.refreshToken).not.toEqual(old);
+      expect(users.get(1)?.refresh_token).toBe(
+        authService.hashToken(result.data.refreshToken),
+      );
+      await expect(
+        guard.canActivate(contextFor(`Bearer ${result.data.accessToken}`).ctx),
+      ).resolves.toBe(true);
+    });
+
+    it('revokes the session when an old refresh token is reused', async () => {
+      const old = await loginPair();
+      await authService.refresh(old, res);
+
+      await expect(authService.refresh(old, res)).rejects.toThrow(
+        UnauthorizedException,
+      );
+      expect(users.get(1)?.refresh_token).toBeNull();
+    });
+
+    it("rejects a refresh token from another tenant's header", async () => {
+      const token = await loginPair();
+      headerTenant = 8;
+      await expect(authService.refresh(token, res)).rejects.toThrow(
+        UnauthorizedException,
+      );
+    });
+
+    it('logout clears the stored refresh token', async () => {
+      await loginPair();
+      await authService.logout(res, issue(7, 'x'));
+      expect(users.get(1)?.refresh_token).toBeNull();
+    });
   });
 });

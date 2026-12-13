@@ -72,6 +72,14 @@ export class UserEntity {
   @Column({ name: 'push_token', type: 'text', default: null })
   push_token!: string;
 
+  @Column({
+    name: 'refresh_token',
+    type: 'text',
+    nullable: true,
+    select: false,
+  })
+  refresh_token?: string | null;
+
   @CreateDateColumn({ name: 'created_at' })
   created_at!: Date;
 
@@ -81,16 +89,12 @@ export class UserEntity {
   @DeleteDateColumn({ name: 'deleted_at' })
   deleted_at!: Date;
 
-  // relations
-  @ManyToOne(() => UserEntity, (user) => user.created_users, {
+  @ManyToOne(() => UserEntity, {
     nullable: true,
     onDelete: 'SET NULL',
   })
   @JoinColumn({ name: 'created_by' })
   created_by!: UserEntity | null;
-
-  @OneToMany(() => UserEntity, (user) => user.created_by)
-  created_users!: UserEntity[];
 
   @OneToMany(() => Target, (target) => target.user)
   targets!: Target[];
