@@ -5,18 +5,12 @@ import { NestExpressApplication } from '@nestjs/platform-express';
 import cookieParser from 'cookie-parser';
 import helmet from 'helmet';
 import { WinstonModule } from 'nest-winston';
-import { join } from 'path';
 import { AppModule } from './app.module';
 import { setupSwagger } from './configs/swagger.config';
 import { winstonConfig } from './configs/winston.config';
 import { AllExceptionFilter } from './middleware/exception.filter';
 
 async function bootstrap() {
-  /** Logger
-   * Create the logger up front so bootstrap-phase errors (e.g. TypeORM
-   * connection/synchronize failures) are captured by Winston too, not just
-   * errors raised after the app has finished initializing.
-   */
   const logger = WinstonModule.createLogger(winstonConfig);
 
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
@@ -25,13 +19,12 @@ async function bootstrap() {
   const configService = app.get(ConfigService);
   const isProd = configService.get('NODE_ENV') === 'production';
   const apiPrefix = configService.get<string>('API_PREFIX') ?? '/api';
-  const port = configService.get<string>('PORT') ?? '3000';
-  const origins =
-    configService.get<string>('CORS_ORIGINS') ?? 'http://localhost:3000';
+  const port = configService.get<string>('PORT') ?? '8080';
+  const origins = configService.get<string>('CORS_ORIGINS');
 
   app.setGlobalPrefix(apiPrefix);
   app.enableCors({
-    origin: origins.split(','),
+    origin: origins?.split(',') ?? [],
     credentials: true,
   });
   app.useGlobalPipes(
@@ -55,12 +48,6 @@ async function bootstrap() {
   app.use(helmet());
   app.use(cookieParser());
 
-  // Serve static files from public directory
-  app.useStaticAssets(join(process.cwd(), 'public'), {
-    prefix: '/public/',
-  });
-
-  // Swagger docs (non-production)
   if (!isProd) {
     setupSwagger(app);
   }
